@@ -16,6 +16,7 @@ Every push and pull request runs `.github/workflows/ci.yml` on a fresh Linux mac
 | Backend | ruff (lint + format), then all backend tests **including integration tests**, against a temporary PostgreSQL 18 + pgvector and Redis built from `sql/01-04` and the migrations |
 | API types up to date | `frontend/src/api/schema.d.ts` matches the API. If it fails: `scripts\gen_api_types.ps1`, then commit |
 | Frontend | eslint, TypeScript check + production build, vitest |
+| Container image | builds the Docker image, runs the migrations with it, starts the API, worker and scheduler from it and checks health, the web app, login and background jobs |
 
 Nothing in CI touches a real database, Azure, WhatsApp or email. Before pushing you can run the
 same checks locally: `scripts\lint.ps1`, `scripts\test.ps1 -Integration`, and in `frontend\`
@@ -23,6 +24,37 @@ same checks locally: `scripts\lint.ps1`, `scripts\test.ps1 -Integration`, and in
 
 **Never commit:** `backend\.env`, database backups (`*.dump`), certificates (`*.pfx`), or files
 with real phone numbers / emails. Keep personal test files in `local\` (ignored by Git).
+
+## Container image (for Azure)
+
+`Dockerfile` builds **one image** for every part of LQA; the start command picks the role.
+Your Windows setup does not use it and does not change.
+
+| Role | Start command |
+|---|---|
+| API + web app | (default) uvicorn on port 8000; serves the web app when `APP_ENV=production` |
+| Worker | `celery -A app.jobs.celery_app:celery worker --loglevel=INFO --pool=prefork --concurrency=2 --hostname=lqa-worker@%h` |
+| Scheduler (one copy only) | `celery -A app.jobs.celery_app:celery beat --loglevel=INFO --schedule=/tmp/celerybeat-schedule` |
+| Migrations | `python scripts/migrate.py upgrade` |
+
+Settings come from environment variables (in Azure: Key Vault); there is no `.env` in the image.
+Without `APP_ENV` it runs as `development`. Logs go to the console. Number of API processes:
+`WEB_CONCURRENCY` (default 2).
+
+With Docker Desktop you can build and try it locally (optional):
+
+```powershell
+docker build -t lqa .
+docker run --rm -p 8000:8000 --env-file backend\.env -e DB_HOST=host.docker.internal `
+  -e REDIS_URL=redis://host.docker.internal:6379/0 lqa
+```
+
+**Knowledge-base files in Azure:** a container's disk is wiped on every restart, so set
+`KB_STORAGE=blob`, `KB_BLOB_ACCOUNT_URL=https://<account>.blob.core.windows.net` and
+`KB_BLOB_CONTAINER`. The app signs in with its managed identity, which needs the
+**Storage Blob Data Contributor** role on the container; no storage key is used.
+`KB_BLOB_MANAGED_IDENTITY_CLIENT_ID` = the client ID of a user-assigned identity (empty =
+system-assigned, or `az login` on a developer PC). On Windows keep `KB_STORAGE=local`.
 
 ## Project layout
 
@@ -546,7 +578,8 @@ scripts\kb_reindex.ps1                                # after switching to real 
 
 API (`/docs`, "Knowledge base"): upload, typed facts, list, details with pieces, edit,
 re-process, archive / restore, delete (admin), search (every staff member), re-embed (admin).
-Originals are kept in `KB_UPLOAD_DIR` (default `uploads\kb`, not in Git) for re-processing.
+Originals are kept for re-processing in `KB_UPLOAD_DIR` (default `uploads\kb`, not in Git), or
+in Azure Blob Storage with `KB_STORAGE=blob` (see "Container image").
 
 **With `AI_PROVIDER=fake` the search uses words only** (`mode: words`): "online MBA fees and EMI"
 finds the fee sheet, but "can I pay monthly?" finds EMI only with the real embedding deployment

@@ -10,9 +10,8 @@ Services flush, routes commit. Every change writes an audit row.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import os
+import logging
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -21,9 +20,10 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.ai.errors import AIError
-from app.core.errors import BadRequestError, ConflictError, NotFoundError
+from app.core.errors import AppError, BadRequestError, ConflictError, NotFoundError
 from app.models import KbChunk, KbDocument, Programme
 from app.models.enums import KbSourceType, KbStatus
+from app.services import kb_files
 from app.services.catalogue_service import today_in_india
 from app.services.changes import apply_changes, audit, changed_fields
 from app.services.kb_chunking import chunk
@@ -39,6 +39,7 @@ from app.services.kb_extract import (
 from app.services.kb_search import model_id
 from app.services.staff_service import normalise_languages
 
+logger = logging.getLogger("app.kb")
 ENTITY = "kb_document"
 EDITABLE = ("title", "programme_code", "language", "valid_until")
 MAX_TITLE = 200
@@ -90,23 +91,28 @@ def checksum(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def stored_path(settings, doc: KbDocument) -> Path:
-    ext = extension(doc.file_name or "") or ".txt"
-    return settings.kb_upload_path / f"{doc.checksum}{ext}"
+def original_name(doc: KbDocument) -> str:
+    """The kept original's name: "<checksum><extension>" (".txt" for manual facts)."""
+    return f"{doc.checksum}{extension(doc.file_name or '') or '.txt'}"
 
 
 def _store(settings, doc: KbDocument, content: bytes) -> None:
-    path = stored_path(settings, doc)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".part")
-    temporary.write_bytes(content)
-    os.replace(temporary, path)
+    kb_files.original_store(settings).save(original_name(doc), content)
 
 
-def remove_file(path: Path) -> None:
-    """A file that cannot be removed does not block deleting the document."""
-    with contextlib.suppress(OSError):
-        path.unlink(missing_ok=True)
+def read_original(settings, doc: KbDocument) -> bytes | None:
+    """The kept original file, or None when it is not kept."""
+    if not doc.checksum:
+        return None
+    return kb_files.original_store(settings).read(original_name(doc))
+
+
+def remove_original(settings, name: str) -> None:
+    """A file that cannot be removed does not block deleting the document (it is logged)."""
+    try:
+        kb_files.original_store(settings).delete(name)
+    except (OSError, AppError) as error:
+        logger.warning("Could not remove the knowledge-base original %s: %s", name, error)
 
 
 # ---------------------------------------------------------------------------------------
@@ -317,16 +323,15 @@ def get_document(session: Session, document_id: int) -> KbDocument:
 def reprocess(session: Session, document_id: int, *, gateway, settings, actor=None) -> IndexReport:
     """Extract, cut and embed again from the kept original file."""
     doc = get_document(session, document_id)
-    path = stored_path(settings, doc)
-    if not doc.checksum or not path.is_file():
+    content = read_original(settings, doc)
+    if content is None:
         raise ConflictError(
             "The original file is not kept on this server: upload it again (as a replacement)."
         )
-    content = path.read_bytes()
     if doc.source_type == KbSourceType.MANUAL:
         extracted = Extracted("text", blocks=[Block(decode(content).strip(), None, None)])
     else:
-        extracted = _read(content, doc.file_name or path.name, settings)
+        extracted = _read(content, doc.file_name or original_name(doc), settings)
     was = doc.status
     doc.status = KbStatus.PROCESSING
     report = _index(session, doc, extracted, gateway, settings)
@@ -400,11 +405,11 @@ def set_archived(session: Session, document_id: int, archived: bool, *, actor=No
     return doc
 
 
-def delete_document(session: Session, document_id: int, *, settings, actor=None) -> Path:
-    """Delete the document and its pieces. Returns the kept original file: remove it with
-    remove_file() after the commit (so a failed commit never loses the original)."""
+def delete_document(session: Session, document_id: int, *, actor=None) -> str:
+    """Delete the document and its pieces. Returns the kept original's name: remove it with
+    remove_original() after the commit (so a failed commit never loses the original)."""
     doc = get_document(session, document_id)
-    path = stored_path(settings, doc)
+    name = original_name(doc)
     audit(
         session,
         ENTITY,
@@ -415,7 +420,7 @@ def delete_document(session: Session, document_id: int, *, settings, actor=None)
     )
     session.delete(doc)  # its pieces go with it (ON DELETE CASCADE)
     session.flush()
-    return path
+    return name
 
 
 def piece_counts(session: Session, document_ids) -> dict[int, int]:

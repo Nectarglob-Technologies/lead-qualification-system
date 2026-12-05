@@ -33,6 +33,8 @@ dependencies = [
     "python-docx>=1.1",          # Word (.docx) text for the knowledge base (Step 15)
     "msal>=1.31",                # Entra ID login: Dataverse (C1); Outlook email incl. managed identity
     "httpx>=0.27",               # HTTP client for the Dataverse Web API (C1)
+    "azure-storage-blob>=12.20",
+    "azure-identity>=1.17",
 ]
 
 # Development tools: "uv sync" installs them by default (leave them out on a server with

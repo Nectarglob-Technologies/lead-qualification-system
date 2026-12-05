@@ -6,6 +6,8 @@
 #   api-types  frontend/src/api/schema.d.ts matches the backend API (else: run
 #              scripts\gen_api_types.ps1 and commit the result)
 #   frontend   eslint, TypeScript check + production build, vitest
+#   container  builds the Docker image, runs the migrations with it, starts the API, worker and
+#              scheduler from it and checks they work (health, web app, login, background jobs)
 #
 # Nothing here touches Azure, a real database or real WhatsApp / email: all of that is faked or
 # temporary. The deploy pipeline (later) runs only after CI is green.
@@ -151,3 +153,125 @@ jobs:
         run: npm run build
       - name: Tests (vitest)
         run: npm test
+
+  container:
+    name: Container image (build + smoke test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: ci-admin-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      IMAGE: lqa:ci
+      PGPASSWORD: ci-admin-password
+      DB_PASSWORD: ci-app-password
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: lqa:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check the image (non-root, no secrets, web app built)
+        run: |
+          test "$(docker run --rm "$IMAGE" id -u)" != "0"
+          docker run --rm "$IMAGE" sh -c '
+            test ! -e /app/backend/.env &&
+            test -f /app/frontend/dist/index.html &&
+            test -z "$(find /app/frontend/dist -name "*.map")" &&
+            test ! -e /app/backend/tests'
+          docker image ls "$IMAGE" --format "Image size: {{.Size}}"
+
+      - name: Create the database (as on a new server)
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE lq_app LOGIN PASSWORD '$DB_PASSWORD';" \
+            -c "CREATE DATABASE lead_qualification ENCODING 'UTF8' TEMPLATE template0;"
+          for f in sql/01_lead_qualification_schema.sql sql/02_lead_qualification_seed.sql \
+                   sql/04_grant_app_user.sql; do
+            psql -h localhost -U postgres -d lead_qualification -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Settings for the containers (throw-away values, production mode, sending off)
+        run: |
+          cat > ci-container.env <<'ENV'
+          APP_ENV=production
+          DB_HOST=localhost
+          DB_PORT=5432
+          DB_NAME=lead_qualification
+          DB_USER=lq_app
+          DB_PASSWORD=ci-app-password
+          DB_ADMIN_USER=postgres
+          DB_ADMIN_PASSWORD=ci-admin-password
+          REDIS_URL=redis://localhost:6379/0
+          JWT_SECRET_KEY=ci-only-jwt-secret-key-not-used-anywhere-else-0123456789
+          AI_PROVIDER=fake
+          WHATSAPP_LIVE_SEND_ENABLED=false
+          EMAIL_ENABLED=false
+          ENV
+
+      - name: Run the migrations from the image
+        run: docker run --rm --network host --env-file ci-container.env "$IMAGE" python scripts/migrate.py upgrade
+
+      - name: Start the API, worker and scheduler from the image
+        run: |
+          RUN="docker run -d --network host --env-file ci-container.env"
+          $RUN --name api "$IMAGE"
+          $RUN --name worker "$IMAGE" celery -A app.jobs.celery_app:celery worker \
+            --loglevel=INFO --pool=prefork --concurrency=2 --hostname=lqa-worker@%h
+          $RUN --name scheduler "$IMAGE" celery -A app.jobs.celery_app:celery beat \
+            --loglevel=INFO --schedule=/tmp/celerybeat-schedule
+
+      - name: Smoke test
+        run: |
+          for i in $(seq 1 30); do
+            curl -fs http://localhost:8000/health/ready > /dev/null && break
+            sleep 2
+          done
+          echo "== /health";  curl -fsS http://localhost:8000/health; echo
+          echo "== web app";  curl -fsS http://localhost:8000/ | grep -q '<div id="root">'
+          echo "== web app route (refresh on a page)"
+          curl -fsS http://localhost:8000/leads | grep -q '<div id="root">'
+          echo "== API docs are off in production"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/docs)" != "200"
+          echo "== a wrong login is refused (401)"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://localhost:8000/api/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"email": "nobody@example.com", "password": "wrong-password-123"}')
+          test "$code" = "401"
+          echo "== worker answers"
+          docker exec worker celery -A app.jobs.celery_app:celery inspect ping --timeout 10
+          echo "== scheduler started"
+          for i in $(seq 1 15); do
+            docker logs scheduler 2>&1 | grep -q "beat: Starting" && break
+            sleep 2
+          done
+          docker logs scheduler 2>&1 | grep -q "beat: Starting"
+          echo "== all containers still running"
+          test "$(docker ps -q --filter name=api --filter name=worker --filter name=scheduler | wc -l)" = "3"
+
+      - name: Container logs
+        if: always()
+        run: |
+          for c in api worker scheduler; do
+            echo "::group::$c"; docker logs "$c" 2>&1 | tail -n 200 || true; echo "::endgroup::"
+          done

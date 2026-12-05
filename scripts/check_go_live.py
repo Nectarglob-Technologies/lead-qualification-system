@@ -78,6 +78,14 @@ def settings_checks(s) -> None:
         ok("ALERT_EMAILS", f"{len(s.alert_email_list)} address(es)")
     else:
         check("WARN", "ALERT_EMAILS is not set", "nobody is emailed when something stops")
+    problems = s.kb_storage_problems()
+    if problems:
+        check("FAIL", "Knowledge-base file storage", "; ".join(problems))
+    elif s.kb_storage == "local":
+        detail = "files are kept on this server's disk; in Azure use KB_STORAGE=blob"
+        check("WARN", "Knowledge-base file storage is local", detail)
+    else:
+        ok("Knowledge-base file storage", f"blob: {s.kb_blob_container}")
     if not s.routing_enabled:
         check("WARN", "ROUTING_ENABLED is false", "leads are not given to counsellors")
     if (ROOT / "frontend" / "dist" / "index.html").is_file():

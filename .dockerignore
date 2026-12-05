@@ -1,0 +1,20 @@
+# Only what the image needs is sent to Docker; everything else stays out (an allow-list, so a
+# new local file - a .env, a backup, a CSV with student data - can never end up in the image).
+*
+!backend/pyproject.toml
+!backend/uv.lock
+!backend/.python-version
+!backend/alembic.ini
+!backend/app/
+!backend/migrations/
+!frontend/
+!scripts/*.py
+!sql/
+
+# Never, even inside the folders allowed above
+**/.env
+**/.env.*
+**/__pycache__
+**/*.py[cod]
+frontend/node_modules
+frontend/dist

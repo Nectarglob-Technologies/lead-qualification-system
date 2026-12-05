@@ -172,7 +172,7 @@ def test_upload_indexes_every_sample(db_session, library, settings):
     ).first()
     assert piece.page_no == 1 and piece.embedding_model == "fake:fake"
     assert piece.embedding is not None and len(piece.embedding) == 1536
-    assert kb_service.stored_path(settings, library["fees"]).is_file()  # original kept
+    assert kb_service.read_original(settings, library["fees"]) is not None  # original kept
 
 
 def test_roadmap_check_fees_and_emi_comes_first(db_session, library, gateway, programme):
@@ -228,7 +228,7 @@ def test_hinglish_question_finds_the_hinglish_answer(db_session, library, gatewa
 
 
 def test_same_file_twice_is_refused(db_session, library, settings, gateway, tag):
-    original = kb_service.stored_path(settings, library["fees"]).read_bytes()
+    original = kb_service.read_original(settings, library["fees"])
     with pytest.raises(ConflictError) as error:
         kb_service.upload_document(
             db_session, original, "again.docx", gateway=gateway, settings=settings
@@ -282,13 +282,13 @@ def test_reprocess_and_delete(db_session, library, settings, gateway):
     before = kb_service.piece_counts(db_session, [doc.id])[doc.id]
     report = kb_service.reprocess(db_session, doc.id, gateway=gateway, settings=settings)
     assert report.pieces == before and doc.status == "active"
-    path = kb_service.delete_document(db_session, doc.id, settings=settings)
+    name = kb_service.delete_document(db_session, doc.id)
     assert db_session.get(KbDocument, doc.id) is None
     assert (
         db_session.scalar(select(func.count(KbChunk.id)).where(KbChunk.document_id == doc.id)) == 0
     )
-    kb_service.remove_file(path)
-    assert not path.exists()
+    kb_service.remove_original(settings, name)
+    assert not (settings.kb_upload_path / name).exists()
 
 
 def test_manual_fact(db_session, settings, gateway, programme, tag):

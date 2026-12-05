@@ -39,14 +39,16 @@ def test_originals_are_kept_by_checksum(tmp_path):
     settings = Settings(_env_file=None, kb_upload_dir=str(tmp_path / "kb"))
     doc = SimpleNamespace(checksum=kb_service.checksum(b"abc"), file_name="Fees.PDF")
     kb_service._store(settings, doc, b"abc")
-    path = kb_service.stored_path(settings, doc)
-    assert path.read_bytes() == b"abc" and path.name.endswith(".pdf")
-    assert not list(path.parent.glob("*.part"))
-    kb_service.remove_file(path)
-    assert not path.exists()
-    kb_service.remove_file(path)  # already gone: fine
+    name = kb_service.original_name(doc)
+    assert name.endswith(".pdf") and (tmp_path / "kb" / name).read_bytes() == b"abc"
+    assert kb_service.read_original(settings, doc) == b"abc"
+    assert not list((tmp_path / "kb").glob("*.part"))
+    kb_service.remove_original(settings, name)
+    assert kb_service.read_original(settings, doc) is None
+    kb_service.remove_original(settings, name)  # already gone: fine
     manual = SimpleNamespace(checksum="x", file_name=None)
-    assert kb_service.stored_path(settings, manual).name == "x.txt"
+    assert kb_service.original_name(manual) == "x.txt"
+    assert kb_service.read_original(settings, SimpleNamespace(checksum=None, file_name="a")) is None
 
 
 def test_relative_upload_dir_is_inside_the_project():

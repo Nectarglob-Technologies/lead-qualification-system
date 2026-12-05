@@ -10,6 +10,7 @@ Usage:
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +26,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_DIR = PROJECT_ROOT / "backend"
 ENV_FILE = BACKEND_DIR / ".env"
 MIN_JWT_SECRET_LENGTH = 32
+BLOB_CONTAINER_NAME = re.compile(r"(?=.{3,63}$)[a-z0-9]+(-[a-z0-9]+)*")
 
 
 class Settings(BaseSettings):
@@ -111,6 +113,15 @@ class Settings(BaseSettings):
     kb_chunk_tokens: int = Field(default=400, ge=50, le=2000)  # size of one piece (approx.)
     kb_chunk_overlap: int = Field(default=60, ge=0, le=500)  # tokens repeated between pieces
     kb_upload_dir: str = "uploads/kb"  # originals, kept for re-processing (never committed)
+    # Where originals are kept: local = KB_UPLOAD_DIR on this server's disk (one Windows
+    # server); blob = an Azure Blob Storage container, signed in with the app's managed identity
+    # (needed in Azure Container Apps, whose disk is wiped on every restart).
+    kb_storage: Literal["local", "blob"] = "local"
+    kb_blob_account_url: str = ""  # https://<storage account>.blob.core.windows.net
+    kb_blob_container: str = "kb-originals"
+    # Client ID of a user-assigned managed identity; empty = the default Azure sign-in
+    # (system-assigned identity in Azure, or "az login" on a developer PC).
+    kb_blob_managed_identity_client_id: str = ""
     kb_search_results: int = Field(default=6, ge=1, le=20)  # pieces returned by a search
 
     # --- Conversation agent (Step 17) ---
@@ -371,6 +382,22 @@ class Settings(BaseSettings):
         """KB_UPLOAD_DIR as an absolute folder (relative paths are inside the project)."""
         path = Path(self.kb_upload_dir)
         return path if path.is_absolute() else PROJECT_ROOT / path
+
+    def kb_storage_problems(self) -> list[str]:
+        """What is missing for the knowledge-base file storage (empty list = ready)."""
+        if self.kb_storage != "blob":
+            return []
+        problems = []
+        url = self.kb_blob_account_url.strip()
+        if not url:
+            problems.append("KB_BLOB_ACCOUNT_URL is not set")
+        elif not url.startswith("https://"):
+            problems.append("KB_BLOB_ACCOUNT_URL must start with https://")
+        if not BLOB_CONTAINER_NAME.fullmatch(self.kb_blob_container):
+            problems.append(
+                "KB_BLOB_CONTAINER must be 3-63 lowercase letters, digits and single hyphens"
+            )
+        return problems
 
     def crm_config_problems(self) -> list[str]:
         """What is missing or not allowed for the CRM connector (empty list = ready)."""

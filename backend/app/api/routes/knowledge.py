@@ -279,9 +279,9 @@ def restore(document_id: int, session: SessionDep, operator: Operator) -> KbDocu
 def delete_document(
     document_id: int, session: SessionDep, admin: Admin, settings: SettingsDep
 ) -> None:
-    path = kb_service.delete_document(session, document_id, settings=settings, actor=admin)
+    name = kb_service.delete_document(session, document_id, actor=admin)
     session.commit()
-    kb_service.remove_file(path)
+    kb_service.remove_original(settings, name)
 
 
 @router.post(
