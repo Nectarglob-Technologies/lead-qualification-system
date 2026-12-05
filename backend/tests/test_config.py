@@ -8,6 +8,14 @@ from pydantic import ValidationError
 from app.core.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def clean_environment(monkeypatch):
+    """Start each test without settings in the environment (CI sets APP_ENV, DB_*, JWT_*...),
+    so the defaults are tested. A test may still set its own with monkeypatch.setenv."""
+    for name in Settings.model_fields:
+        monkeypatch.delenv(name.upper(), raising=False)
+
+
 def make(**overrides) -> Settings:
     """Settings that ignore the real .env file, so tests are repeatable."""
     return Settings(_env_file=None, **overrides)
