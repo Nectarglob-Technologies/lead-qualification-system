@@ -1,0 +1,4 @@
+code,name,university,level,mode,specialisations,duration_months,total_fee_inr,emi_from_inr,aliases,accreditations,description,brochure_url,is_active,min_qualification,min_graduation_pct,min_work_experience_years,min_age,eligibility_notes
+DEMO-OMBA,Online MBA,Demo University,pg,online,Marketing|HR|Finance|Operations,24,160000,6700,online mba|mba online|distance mba,UGC-DEB|AICTE,Two-year online MBA for working professionals,https://example.com/brochures/omba.pdf,true,graduate,50,0,,Final-year students may apply provisionally
+DEMO-OBBA,Online BBA,Demo University,ug,online,General Management,36,"1,20,000",4000,online bba|bba online,UGC-DEB,Three-year online BBA,,true,12th,45,,17,
+DEMO-PGC-DM,PG Certificate in Digital Marketing,Demo University,certificate,online,Digital Marketing,6,45000,,digital marketing course|pgc digital marketing,,Six-month certificate,,true,graduate,,,,

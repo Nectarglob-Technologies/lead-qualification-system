@@ -1,0 +1,77 @@
+# The backend is a uv project: run "uv sync" in this folder (scripts\setup.ps1 does it).
+# uv creates backend\.venv and backend\uv.lock (keep uv.lock in Git: everyone gets the
+# same versions). Add a package: uv add <name>. Upgrade: uv lock --upgrade, then uv sync.
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lead-qualification-agent"
+version = "0.1.0"
+description = "AI agent that re-engages raw student leads, qualifies and scores them, and routes high-potential leads to counsellors."
+requires-python = ">=3.12"
+
+# Core libraries. Later steps use them; installing them now keeps the environment stable.
+dependencies = [
+    "fastapi>=0.115",            # web API (Step 3)
+    "uvicorn[standard]>=0.30",   # server that runs the API (Step 3)
+    "sqlalchemy>=2.0.30",        # database models and queries (Step 2)
+    "psycopg[binary]>=3.2",      # PostgreSQL driver (Windows wheels included)
+    "alembic>=1.16",             # database migrations (Step 2)
+    "pydantic>=2.7",             # data validation
+    "pydantic-settings>=2.3",    # settings from .env / environment variables
+    "redis>=5.0",                # client for Memurai / Redis
+    "celery>=5.4",               # background jobs (Step 21)
+    "pgvector>=0.3",             # vector column type for the knowledge base (Step 2)
+    "pyjwt>=2.8",                # login tokens (Step 4)
+    "pwdlib[argon2]>=0.2",       # password hashing with Argon2 (Step 4)
+    "python-multipart>=0.0.9",   # form login used by the /docs Authorize button (Step 4)
+    "openai>=1.60",              # Azure AI Foundry OpenAI v1 API: GPT models, embeddings (Step 5)
+    "anthropic>=0.75",           # Azure AI Foundry Anthropic API: Claude models (Step 5)
+    "openpyxl>=3.1",             # read Excel (.xlsx) lead files (Step 11)
+    "pypdf>=4.0",                # PDF text for the knowledge base (Step 15)
+    "python-docx>=1.1",          # Word (.docx) text for the knowledge base (Step 15)
+    "msal>=1.31",                # Entra ID login: Dataverse (C1); Outlook email incl. managed identity
+    "httpx>=0.27",               # HTTP client for the Dataverse Web API (C1)
+]
+
+# Development tools: "uv sync" installs them by default (leave them out on a server with
+# "uv sync --no-dev").
+[dependency-groups]
+dev = [
+    "pytest>=8.0",               # tests
+    "ruff>=0.6",                 # linting and formatting
+    "httpx>=0.27",               # FastAPI test client (Step 3)
+]
+
+# The importable package is "app" (backend\app). Its prompt templates (app\ai\prompts\*.md)
+# are included because they are inside the package folder. Hatchling writes no *.egg-info.
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# "." = backend (the app package), ".." = project root (tests also check scripts\*.py)
+pythonpath = [".", ".."]
+addopts = "-ra"
+markers = [
+    "integration: needs the real PostgreSQL database and Memurai (run with scripts\\test.ps1 -Integration)",
+    "live: makes real calls to Azure AI Foundry (run with scripts\\test.ps1 -Live)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+# Import sorting: "app" is first-party; src paths are relative to the project root
+# (scripts\lint.ps1 and VS Code run ruff from there with this file as --config).
+src = ["scripts", "backend/tests"]
+
+[tool.ruff.lint]
+# E/F: errors, I: import order, B: likely bugs, UP: modern syntax, SIM: simplifications
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.ruff.format]
+quote-style = "double"

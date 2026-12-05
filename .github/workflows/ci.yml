@@ -1,0 +1,153 @@
+# CI: checks every push and pull request on a fresh Linux machine.
+#
+#   backend    ruff (lint + format), then ALL backend tests including the integration tests,
+#              against a temporary PostgreSQL 18 + pgvector and a temporary Redis that exist only
+#              for this run (built from sql/01-04 + the Alembic migrations, like a real install)
+#   api-types  frontend/src/api/schema.d.ts matches the backend API (else: run
+#              scripts\gen_api_types.ps1 and commit the result)
+#   frontend   eslint, TypeScript check + production build, vitest
+#
+# Nothing here touches Azure, a real database or real WhatsApp / email: all of that is faked or
+# temporary. The deploy pipeline (later) runs only after CI is green.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:          # the deploy pipeline reuses this file
+  workflow_dispatch:      # "Run workflow" button
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (lint + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_PASSWORD: ci-admin-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # Throw-away values for the temporary services above (no real secrets in CI)
+      APP_ENV: test
+      DB_HOST: localhost
+      DB_PORT: "5432"
+      DB_NAME: lead_qualification
+      DB_USER: lq_app
+      DB_PASSWORD: ci-app-password
+      DB_ADMIN_USER: postgres
+      DB_ADMIN_PASSWORD: ci-admin-password
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-only-jwt-secret-key-not-used-anywhere-else-0123456789
+      AI_PROVIDER: fake
+      PGPASSWORD: ci-admin-password
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Install packages (exact versions from uv.lock)
+        working-directory: backend
+        run: uv sync --locked
+
+      - name: Lint (ruff)
+        run: |
+          backend/.venv/bin/ruff check --config backend/pyproject.toml backend scripts
+          backend/.venv/bin/ruff format --config backend/pyproject.toml --check backend scripts
+
+      - name: Create the database (as on a new server)
+        run: |
+          psql -h localhost -U postgres -d postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE lq_app LOGIN PASSWORD '$DB_PASSWORD';" \
+            -c "CREATE DATABASE lead_qualification ENCODING 'UTF8' TEMPLATE template0;"
+          for f in sql/01_lead_qualification_schema.sql sql/02_lead_qualification_seed.sql \
+                   sql/03_sample_programmes_for_testing.sql sql/04_grant_app_user.sql; do
+            echo "== $f"
+            psql -h localhost -U postgres -d lead_qualification -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Apply the migrations
+        run: backend/.venv/bin/python scripts/migrate.py upgrade
+
+      - name: Tests (unit + integration)
+        working-directory: backend
+        run: .venv/bin/python -m pytest --integration -q -ra
+
+  api-types:
+    name: API types up to date
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_ENV: test
+      JWT_SECRET_KEY: ci-only-jwt-secret-key-not-used-anywhere-else-0123456789
+      AI_PROVIDER: fake
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install
+        run: |
+          (cd backend && uv sync --locked --no-dev)
+          (cd frontend && npm ci)
+      - name: Regenerate the TypeScript API types from the backend
+        run: |
+          backend/.venv/bin/python scripts/export_openapi.py
+          (cd frontend && npm run --silent gen:api)
+      - name: Compare with the committed file
+        run: |
+          if ! git diff --quiet -- frontend/src/api/schema.d.ts; then
+            git --no-pager diff --stat -- frontend/src/api/schema.d.ts
+            echo "::error::frontend/src/api/schema.d.ts is out of date. Run scripts\\gen_api_types.ps1 and commit the result."
+            exit 1
+          fi
+
+  frontend:
+    name: Frontend (lint, types, build, tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Lint (eslint)
+        run: npm run lint
+      - name: TypeScript check + production build
+        run: npm run build
+      - name: Tests (vitest)
+        run: npm test

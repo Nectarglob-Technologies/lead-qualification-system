@@ -1,0 +1,7 @@
+Lead ID,Call Date,Disposition,Counsellor,Remarks
+CRM1100,2026-01-05,RNR,Sana,
+CRM1100,2026-01-08,RNR,Sana,
+CRM1100,2026-01-12,"Ringing, no response",Sana,
+CRM1102,2026-04-02,Busy,Vikas,asked to call on weekend
+CRM9999,2026-04-02,Call back later,Vikas,no such lead
+CRM1101,2026-02-01,,,
