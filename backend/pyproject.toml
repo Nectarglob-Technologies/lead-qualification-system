@@ -35,6 +35,7 @@ dependencies = [
     "httpx>=0.27",               # HTTP client for the Dataverse Web API (C1)
     "azure-storage-blob>=12.20",
     "azure-identity>=1.17",
+    "packaging>=24",
 ]
 
 # Development tools: "uv sync" installs them by default (leave them out on a server with
