@@ -4,7 +4,7 @@ using 'main.bicep'
 
 param location = 'centralindia'
 // Change to 'southindia' if Azure refuses the PostgreSQL size in Central India (SkuNotAvailable)
-param postgresLocation = 'centralindia'
+param postgresLocation = 'southindia'
 param postgresSku = 'Standard_B1ms'
 param postgresStorageGb = 32
 param postgresVersion = '18'
