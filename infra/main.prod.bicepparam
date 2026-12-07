@@ -38,7 +38,8 @@ param appSettings = {
   WHATSAPP_BUSINESS_ACCOUNT_ID: ''
 
   EMAIL_ENABLED: 'true'
-  EMAIL_LIVE_SEND_ENABLED: 'false'
+  EMAIL_LIVE_SEND_ENABLED: 'true'
+  EMAIL_RECIPIENTS: 'test'
   EMAIL_FROM_NAME: 'Yangpoo Admissions'
   EMAIL_READ_FOLDER: 'LQA'
   EMAIL_SUBJECT_TAG: 'Yangpoo'
