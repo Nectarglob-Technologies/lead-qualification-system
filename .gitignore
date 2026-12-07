@@ -50,3 +50,6 @@ Thumbs.db
 # Frontend
 frontend/node_modules/
 frontend/dist/
+
+# Compiled Bicep (az bicep build) - the .bicep files are the source
+infra/**/*.json

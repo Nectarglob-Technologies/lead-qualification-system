@@ -16,6 +16,7 @@ Every push and pull request runs `.github/workflows/ci.yml` on a fresh Linux mac
 | Backend | ruff (lint + format), then all backend tests **including integration tests**, against a temporary PostgreSQL 18 + pgvector and Redis built from `sql/01-04` and the migrations |
 | API types up to date | `frontend/src/api/schema.d.ts` matches the API. If it fails: `scripts\gen_api_types.ps1`, then commit |
 | Frontend | eslint, TypeScript check + production build, vitest |
+| Infrastructure (Bicep build) | compiles and lints the Bicep files in `infra/` |
 | Container image | builds the Docker image, runs the migrations with it, starts the API, worker and scheduler from it and checks health, the web app, login and background jobs |
 
 Nothing in CI touches a real database, Azure, WhatsApp or email. Before pushing you can run the
@@ -55,6 +56,14 @@ docker run --rm -p 8000:8000 --env-file backend\.env -e DB_HOST=host.docker.inte
 **Storage Blob Data Contributor** role on the container; no storage key is used.
 `KB_BLOB_MANAGED_IDENTITY_CLIENT_ID` = the client ID of a user-assigned identity (empty =
 system-assigned, or `az login` on a developer PC). On Windows keep `KB_STORAGE=local`.
+
+## Azure (resources)
+
+`infra/` describes every Azure resource in Bicep: PostgreSQL 18, Azure Managed Redis, Key Vault,
+container registry, storage, Container Apps (API + web app, worker, scheduler, migrations job)
+and logs, in `rg-lqa-prod` (Central India). The **Infrastructure** workflow creates and updates
+them after your approval; GitHub signs in to Azure with OIDC (no stored password). One-time
+setup and the secrets to enter: [docs/azure_setup.md](docs/azure_setup.md).
 
 ## Project layout
 

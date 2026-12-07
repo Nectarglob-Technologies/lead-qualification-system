@@ -1,0 +1,45 @@
+// Production settings for infra/main.bicep. Committed to Git: NO secrets and NO personal data
+// here (phone numbers, email addresses). Those go into Key Vault (docs/azure_setup.md, step 4).
+using 'main.bicep'
+
+param location = 'centralindia'
+// Change to 'southindia' if Azure refuses the PostgreSQL size in Central India (SkuNotAvailable)
+param postgresLocation = 'centralindia'
+param postgresSku = 'Standard_B1ms'
+param postgresStorageGb = 32
+param postgresVersion = '18'
+param redisSku = 'Balanced_B0'
+
+// Supplied by the Infrastructure workflow (GitHub environment "production"), never typed here
+param postgresAdminPassword = readEnvironmentVariable('PG_ADMIN_PASSWORD', '')
+param adminObjectId = readEnvironmentVariable('ADMIN_OBJECT_ID', '')
+param appImage = readEnvironmentVariable('APP_IMAGE', '')
+
+// Non-secret app settings. Bicep itself sets APP_ENV, database, Redis, storage, email sign-in
+// and the public URL; secrets come from Key Vault. Turning a feature on (AI_PROVIDER=foundry,
+// WHATSAPP_ENABLED=true, EMAIL_ENABLED=true) means its Key Vault secrets must exist first.
+param appSettings = {
+  LOG_LEVEL: 'INFO'
+  AGENT_BRAND_NAME: 'Yangpoo'
+
+  AI_PROVIDER: 'fake'
+  AZURE_AI_ENDPOINT: ''
+  AI_CHAT_API: 'anthropic'
+  AI_CHAT_DEPLOYMENT: ''
+  AI_EMBED_DEPLOYMENT: ''
+
+  CRM_PROVIDER: 'none'
+  CRM_WRITE_BACK_ENABLED: 'false'
+
+  // Live sending stays off until it is approved (phase F)
+  WHATSAPP_ENABLED: 'false'
+  WHATSAPP_LIVE_SEND_ENABLED: 'false'
+  WHATSAPP_PHONE_NUMBER_ID: ''
+  WHATSAPP_BUSINESS_ACCOUNT_ID: ''
+
+  EMAIL_ENABLED: 'false'
+  EMAIL_LIVE_SEND_ENABLED: 'false'
+  EMAIL_FROM_NAME: 'Yangpoo Admissions'
+  EMAIL_READ_FOLDER: 'LQA'
+  EMAIL_SUBJECT_TAG: 'Yangpoo'
+}

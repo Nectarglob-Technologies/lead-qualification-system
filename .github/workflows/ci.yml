@@ -6,6 +6,7 @@
 #   api-types  frontend/src/api/schema.d.ts matches the backend API (else: run
 #              scripts\gen_api_types.ps1 and commit the result)
 #   frontend   eslint, TypeScript check + production build, vitest
+#   infra      compiles the Bicep files (infra/), so a mistake shows up before a deployment
 #   container  builds the Docker image, runs the migrations with it, starts the API, worker and
 #              scheduler from it and checks they work (health, web app, login, background jobs)
 #
@@ -153,6 +154,23 @@ jobs:
         run: npm run build
       - name: Tests (vitest)
         run: npm test
+
+  infra:
+    name: Infrastructure (Bicep build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PG_ADMIN_PASSWORD: ci-only-placeholder-password   # the parameters file reads it
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bicep build and lint
+        run: |
+          az bicep install --only-show-errors
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build --file infra/bootstrap/github-identity.bicep --stdout > /dev/null
+          az bicep build-params --file infra/main.prod.bicepparam --stdout > /dev/null
+          az bicep lint --file infra/main.bicep
+          az bicep lint --file infra/bootstrap/github-identity.bicep
 
   container:
     name: Container image (build + smoke test)

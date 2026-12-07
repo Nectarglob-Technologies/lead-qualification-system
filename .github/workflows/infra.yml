@@ -1,0 +1,122 @@
+# Creates / updates the Azure resources from infra/main.bicep (docs/azure_setup.md).
+# Run by hand: Actions -> Infrastructure -> Run workflow. It waits for your approval
+# (GitHub environment "production"), then: checks, preview (what-if), deploy.
+name: Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preview = show the changes only; deploy = preview, then apply"
+        type: choice
+        options: [deploy, preview]
+        default: deploy
+
+permissions:
+  id-token: write   # Azure sign-in with OIDC (no stored Azure password)
+  contents: read
+
+concurrency:
+  group: infra-production
+  cancel-in-progress: false
+
+jobs:
+  infra:
+    name: Azure resources (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      DEPLOYMENT: lqa-infra
+      PARAMS: infra/main.prod.bicepparam
+      PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}
+      ADMIN_OBJECT_ID: ${{ vars.ADMIN_OBJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Settings present?
+        run: |
+          missing=""
+          for v in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_RESOURCE_GROUP ADMIN_OBJECT_ID; do
+            [ -n "$(eval echo \${$v:-})" ] || missing="$missing $v"
+          done
+          [ -n "$PG_ADMIN_PASSWORD" ] || missing="$missing PG_ADMIN_PASSWORD(secret)"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing in the GitHub environment 'production':$missing. Run scripts/azure_bootstrap.ps1 (docs/azure_setup.md)."
+            exit 1
+          fi
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Keep the app image that is running (if any)
+        run: |
+          image=$(az containerapp show -g "$RG" -n lqa-api --query "properties.template.containers[0].image" -o tsv 2>/dev/null || true)
+          case "$image" in
+            *.azurecr.io/*) echo "APP_IMAGE=$image" >> "$GITHUB_ENV"; echo "Keeping the running image: $image" ;;
+            *) echo "No app deployed yet: the apps keep the placeholder image." ;;
+          esac
+
+      - name: Read the parameters
+        run: |
+          az bicep install --only-show-errors
+          az bicep build-params --file "$PARAMS" --outfile /tmp/params.json --only-show-errors
+          p() { jq -r ".parameters.$1.value" /tmp/params.json; }
+          {
+            echo "PG_LOCATION=$(p postgresLocation)"
+            echo "PG_SKU=$(p postgresSku)"
+            echo "PG_VERSION=$(p postgresVersion)"
+          } >> "$GITHUB_ENV"
+
+      # Bicep cannot ask Azure which sizes this subscription may use: check before creating anything
+      - name: Pre-flight - PostgreSQL size and version offered?
+        run: |
+          skus=$(az postgres flexible-server list-skus -l "$PG_LOCATION" -o json --only-show-errors)
+          if ! echo "$skus" | jq -e --arg s "$PG_SKU" '[..|.name? // empty] | index($s)' > /dev/null; then
+            echo "::error::PostgreSQL size $PG_SKU is not offered in $PG_LOCATION for this subscription. Change postgresSku or postgresLocation in $PARAMS."
+            echo "Burstable sizes offered in $PG_LOCATION:"
+            echo "$skus" | jq -r '.[0].supportedServerEditions[]? | select(.name=="Burstable") | .supportedServerSkus[].name'
+            exit 1
+          fi
+          if ! echo "$skus" | jq -e --arg v "$PG_VERSION" '.[0].supportedServerVersions[]?.name | select(. == $v)' > /dev/null; then
+            echo "::error::PostgreSQL $PG_VERSION is not offered in $PG_LOCATION."
+            exit 1
+          fi
+          echo "OK: PostgreSQL $PG_VERSION, $PG_SKU in $PG_LOCATION"
+
+      - name: Preview (what-if)
+        run: |
+          az deployment group what-if -g "$RG" -n "$DEPLOYMENT" -p "$PARAMS" --only-show-errors \
+            --exclude-change-types NoChange Ignore
+
+      - name: Deploy
+        if: inputs.mode == 'deploy'
+        run: |
+          az deployment group create -g "$RG" -n "$DEPLOYMENT" -p "$PARAMS" \
+            --only-show-errors --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          {
+            echo "### Azure resources are up to date"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| App address | $(o apiUrl) |"
+            echo "| Placeholder image (no app deployed yet) | $(o usesPlaceholderImage) |"
+            echo "| PostgreSQL | \`$(o postgresServerName)\` ($(o postgresLocation)), database \`$(o databaseName)\` |"
+            echo "| Key Vault | \`$(o keyVaultName)\` |"
+            echo "| Container registry | \`$(o registryLoginServer)\` |"
+            echo "| Storage | \`$(o storageAccountName)\` |"
+            echo "| Redis | \`$(o redisName)\` |"
+            echo ""
+            echo "Next: enter the secrets in Key Vault (docs/azure_setup.md, step 4)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
