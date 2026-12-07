@@ -1,0 +1,170 @@
+# Deploys the app to Azure (docs/azure_setup.md, step 6). Run by hand from main, typing DEPLOY.
+#   1. checks   the commit passed CI, the required Key Vault secrets exist
+#   2. build    the image is built inside Azure Container Registry (from the Dockerfile)
+#   3. infra    the Infrastructure workflow switches the apps to that image
+#   4. migrate  the lqa-migrate job upgrades the database, then the app's health is checked
+name: Deploy to Azure
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type DEPLOY"
+        required: true
+
+permissions:
+  id-token: write   # Azure sign-in with OIDC
+  contents: read
+  actions: read     # to see that CI passed for this commit
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirmation and branch
+        run: |
+          if [ "${{ inputs.confirm }}" != "DEPLOY" ]; then
+            echo "::error::Type DEPLOY in the confirm box."; exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Deploy from the main branch."; exit 1
+          fi
+
+      - name: CI passed for this commit?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
+          if [ "${n:-0}" -lt 1 ]; then
+            echo "::error::CI has not passed for commit ${GITHUB_SHA::7}. Wait for the CI run to turn green, then deploy again."
+            exit 1
+          fi
+          echo "CI passed for ${GITHUB_SHA::7}."
+
+  build:
+    name: Build the image
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}   # environment variables exist only in "production" jobs
+      PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}   # the parameters file reads it
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource names
+        run: |
+          az deployment group show -g "$RG" -n lqa-infra --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          { echo "ACR=$(o registryName)"; echo "ACR_SERVER=$(o registryLoginServer)"; echo "KV=$(o keyVaultName)"; } >> "$GITHUB_ENV"
+
+      - name: Required Key Vault secrets present?
+        run: |
+          az bicep install --only-show-errors
+          az bicep build-params --file infra/main.prod.bicepparam --outfile /tmp/params.json --only-show-errors
+          s() { jq -r ".parameters.appSettings.value.$1 // \"\"" /tmp/params.json | tr 'A-Z' 'a-z'; }
+          need="jwt-secret-key db-app-password db-owner-password redis-url"
+          [ "$(s AI_PROVIDER)" = "foundry" ] && need="$need azure-ai-api-key"
+          [ "$(s WHATSAPP_ENABLED)" = "true" ] && need="$need whatsapp-access-token whatsapp-app-secret whatsapp-verify-token whatsapp-test-numbers"
+          [ "$(s EMAIL_ENABLED)" = "true" ] && need="$need email-mailbox email-link-secret email-test-recipients alert-emails"
+          have=$(az keyvault secret list --vault-name "$KV" --query "[].name" -o tsv --only-show-errors)
+          missing=""
+          for n in $need; do echo "$have" | grep -qx "$n" || missing="$missing $n"; done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing in Key Vault $KV:$missing (docs/azure_setup.md, step 4). The apps cannot start without them."
+            exit 1
+          fi
+          echo "All required secrets are in $KV."
+
+      - name: Build the image in Azure Container Registry
+        id: build
+        run: |
+          tag="lqa:${GITHUB_SHA::12}"
+          az acr build -r "$ACR" -t "$tag" -t lqa:latest --platform linux/amd64 --only-show-errors .
+          echo "image=$ACR_SERVER/$tag" >> "$GITHUB_OUTPUT"
+          echo "Built $ACR_SERVER/$tag"
+
+  infra:
+    name: Switch the apps to the new image
+    needs: build
+    uses: ./.github/workflows/infra.yml
+    with:
+      mode: deploy
+      app_image: ${{ needs.build.outputs.image }}
+    secrets: inherit
+
+  migrate:
+    name: Migrate the database and check health
+    needs: [build, infra]
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+    steps:
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource names
+        run: |
+          az extension add --name containerapp --upgrade --only-show-errors
+          az deployment group show -g "$RG" -n lqa-infra --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          { echo "JOB=$(o migrateJobName)"; echo "API_URL=$(o apiUrl)"; } >> "$GITHUB_ENV"
+
+      - name: Run the migrations (job lqa-migrate)
+        run: |
+          execution=$(az containerapp job start -g "$RG" -n "$JOB" --query name -o tsv --only-show-errors)
+          echo "Started $execution"
+          for i in $(seq 1 90); do
+            status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$execution" \
+              --query properties.status -o tsv --only-show-errors)
+            echo "try $i: $status"
+            case "$status" in
+              Succeeded) echo "Migrations done."; exit 0 ;;
+              Failed|Stopped|Degraded)
+                echo "::error::The migrations job ended with '$status'. Its log: Azure portal -> $RG -> $JOB -> Execution history -> $execution -> Console logs."
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::The migrations job did not finish within 15 minutes."; exit 1
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS "$API_URL/health/ready" > /dev/null; then break; fi
+            echo "try $i: not ready yet"; sleep 10
+          done
+          health=$(curl -fsS "$API_URL/health")
+          echo "$health" | jq .
+          curl -fsS "$API_URL/" | grep -q '<div id="root">'
+          {
+            echo "### LQA is deployed"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| App | $API_URL |"
+            echo "| Image | \`${{ needs.build.outputs.image }}\` |"
+            echo "| Database | $(echo "$health" | jq -r '.checks.database.ok') |"
+            echo "| Redis | $(echo "$health" | jq -r '.checks.redis.ok') |"
+            echo "| Migration version | $(echo "$health" | jq -r '.migration_version') |"
+          } >> "$GITHUB_STEP_SUMMARY"

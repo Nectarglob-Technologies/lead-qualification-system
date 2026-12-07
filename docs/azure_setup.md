@@ -1,8 +1,10 @@
 # Azure setup (phase D: the resources)
 
 Everything LQA needs in Azure is described in `infra/` (Bicep) and created by the GitHub
-workflow **Infrastructure**. You do steps 1-4 once. After that, a change to the resources is a
-change to `infra/` plus a run of the workflow.
+workflow **Infrastructure**. You do steps 1-6 once. After that, a change to the resources is a
+change to `infra/` plus a run of Infrastructure, and a new app version is a run of **Deploy to
+Azure**. Every workflow that changes Azure is started by hand, from `main` only, and the
+destructive ones ask you to type a word (`RESTORE`, `DEPLOY`).
 
 | Resource (in `rg-lqa-prod`, Central India) | Purpose |
 |---|---|
@@ -46,7 +48,8 @@ It shows the subscription and repository and asks you to type `YES`, then:
   Administrator** role (it may only hand out AcrPull, Key Vault Secrets User / Officer and
   Storage Blob Data Contributor), both on `rg-lqa-prod` only. It trusts the GitHub environment
   `production` of this repository, in both subject formats GitHub uses;
-- in GitHub: creates the environment **production** with you as the required reviewer, sets the
+- in GitHub: creates the environment **production** (with you as required reviewer where the
+  GitHub plan allows it: on Free, Pro and Team that rule exists only for public repositories), sets the
   variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`,
   `AZURE_RESOURCE_GROUP`, `ADMIN_OBJECT_ID` and generates the secret `PG_ADMIN_PASSWORD`
   (never shown; the first Infrastructure run also copies it to Key Vault as `pg-admin-password`).
@@ -55,14 +58,16 @@ Running it again is safe (it updates in place and keeps an existing `PG_ADMIN_PA
 
 ## 2. Check GitHub
 
-Repository -> Settings -> Environments -> **production**: you are the required reviewer, and the
-five variables and the secret are there. (If the script could not set the reviewer, add it here.
-Without the GitHub CLI: `scripts\azure_bootstrap.ps1 -SkipGitHub` prints the values to enter.)
+Repository -> Settings -> Environments -> **production**: the five variables and the secret are
+there. Under *Deployment branches and tags* choose **Selected branches and tags** and add `main`,
+so only reviewed code can sign in to Azure. (Without the GitHub CLI: `scripts\azure_bootstrap.ps1 -SkipGitHub` prints the values to enter.)
 
 ## 3. Create the resources
 
-GitHub -> Actions -> **Infrastructure** -> Run workflow (`deploy`) -> **Review deployments** ->
-approve `production`. Choose `preview` instead to only see what would change.
+GitHub -> Actions -> **Infrastructure** -> Run workflow (branch `main`, mode `deploy`). Choose
+`preview` instead to only see what would change. On this subscription Azure refused PostgreSQL
+B1ms in Central India although it is listed there; the database then runs in the region set by
+`postgresLocation` in `infra/main.prod.bicepparam` (for example South India, where SACS runs B1ms).
 
 The run checks the settings, checks that Azure offers PostgreSQL 18 in the chosen size and
 region, shows the preview, then creates everything: about **20-30 minutes** the first time
@@ -75,12 +80,13 @@ You have the **Key Vault Secrets Officer** role on the vault (given by step 3; a
 minutes). Use the vault name from the run summary:
 
 ```powershell
-$kv = "kv-lqa-xxxxxxxx"
+$kv = az deployment group show -g rg-lqa-prod -n lqa-infra --query properties.outputs.keyVaultName.value -o tsv
 function New-Secret { python -c "import secrets; print(secrets.token_urlsafe(48))" }
 
-az keyvault secret set --vault-name $kv -n jwt-secret-key    --value (New-Secret) -o none
-az keyvault secret set --vault-name $kv -n db-app-password   --value (New-Secret) -o none
-az keyvault secret set --vault-name $kv -n db-owner-password --value (New-Secret) -o none
+# --value=... keeps a value that starts with "-" from being read as an option
+az keyvault secret set --vault-name $kv -n jwt-secret-key    --value="$(New-Secret)" -o none
+az keyvault secret set --vault-name $kv -n db-app-password   --value="$(New-Secret)" -o none
+az keyvault secret set --vault-name $kv -n db-owner-password --value="$(New-Secret)" -o none
 az keyvault secret list --vault-name $kv --query "[].name" -o tsv
 ```
 
@@ -101,6 +107,35 @@ Phone numbers and email addresses are kept in Key Vault, not in Git. A feature s
 cannot start. Secrets are never printed: `--value` reads them from the command, and `-o none`
 keeps the output quiet.
 
+## 5. Load your database (Database restore)
+
+Run **Infrastructure** once more first (it gives you and GitHub the rights for the next steps).
+Then, on your PC, with the PostgreSQL 18 tools (keep the dump outside the project folder: it holds
+personal data):
+
+```powershell
+$st = az deployment group show -g rg-lqa-prod -n lqa-infra --query properties.outputs.storageAccountName.value -o tsv
+pg_dump -h localhost -U postgres -d "Lead_Qualification_Db" -Fc --no-owner --no-privileges -f D:\Backups\lqa_local.dump
+az storage blob upload --auth-mode login --account-name $st -c db-backups -n imports/lqa_local.dump -f D:\Backups\lqa_local.dump --overwrite
+az storage blob upload-batch --auth-mode login --account-name $st -d kb-originals -s uploads\kb
+```
+
+(The last line copies the knowledge-base originals, so re-processing works in Azure; skip it if
+`uploads\kb` is empty.) Then GitHub -> Actions -> **Database restore** -> Run workflow: file
+`imports/lqa_local.dump`, confirm `RESTORE`. It stops the apps, creates the logins `lq_owner` and
+`lq_app` with the Key Vault passwords and the extensions, replaces the schema `lq` with the dump,
+gives `lq_app` the same rights as on your PC (read-only on `alembic_version`), shows the counts
+and starts the apps again. The firewall is opened for that run's machine only and always closed.
+Uploaded dumps are deleted automatically after 7 days.
+
+## 6. Deploy the app (Deploy to Azure)
+
+GitHub -> Actions -> **Deploy to Azure** -> Run workflow (branch `main`), confirm `DEPLOY`. It
+checks that CI passed for that commit and that the required secrets exist, builds the image in
+the container registry, switches the apps to it (through Infrastructure), runs the migrations job
+`lqa-migrate`, then checks `/health/ready` and the web app. The summary shows the app address;
+sign in with your existing staff account. Run it again for every new version.
+
 ## Changing settings later
 
 Non-secret settings: edit `appSettings` in `infra/main.prod.bicepparam`, commit, push, run
@@ -116,6 +151,9 @@ adds this to the deployment). Sizes and regions: the parameters at the top of th
 | `SkuNotAvailable` while creating PostgreSQL | Azure refused the size although it is listed. Delete the failed server (`az postgres flexible-server delete -g rg-lqa-prod -n psql-lqa-<suffix> --yes`), set `postgresLocation = 'southindia'` (or `postgresSku = 'Standard_B2s'`), push, run again. Resources already created are kept |
 | `Forbidden` when setting a secret | The Key Vault role is still spreading: wait 5 minutes and try again |
 | Settings present? fails | Step 1 has not run for this repository, or the environment is not called `production` |
+| Database restore: `AuthorizationPermissionMismatch` on download | Run **Infrastructure** once after updating `infra/` (it gives GitHub read access to `db-backups`), wait 5 minutes |
+| Deploy: "CI has not passed" | Wait for the CI run of that commit to turn green, then run Deploy again |
+| Deploy: migrations job failed | Azure portal -> rg-lqa-prod -> `lqa-migrate` -> Execution history -> the run -> Console logs |
 
 ## Cost
 

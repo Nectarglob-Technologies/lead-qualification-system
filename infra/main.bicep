@@ -37,6 +37,9 @@ param adminObjectId string = ''
 @description('Non-secret settings for the app (environment variables). Secrets never go here')
 param appSettings object = {}
 
+@description('Identity GitHub deploys with (created by scripts/azure_bootstrap.ps1, same resource group)')
+param deployerIdentityName string = 'id-lqa-github'
+
 param tags object = {
   project: 'lead-qualification'
   environment: 'production'
@@ -80,6 +83,12 @@ resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
     sku: { name: 'PerGB2018' }
     retentionInDays: 30
   }
+}
+
+// ------------------------------------------------------------------ GitHub's identity (from the bootstrap)
+// Reads the database passwords from Key Vault and the dumps in db-backups (Database restore).
+resource deployer 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: deployerIdentityName
 }
 
 // ------------------------------------------------------------------ the app's identity
@@ -146,6 +155,16 @@ resource kvSecretsOfficer 'Microsoft.Authorization/roleAssignments@2022-04-01' =
   }
 }
 
+resource kvDeployerReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(keyVault.id, deployer.id, roles.keyVaultSecretsUser)
+  scope: keyVault
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.keyVaultSecretsUser)
+    principalId: deployer.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
 resource pgAdminSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
   parent: keyVault
   name: 'pg-admin-password'
@@ -200,6 +219,15 @@ resource backupLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2
     policy: {
       rules: [
         {
+          name: 'delete-imported-dumps'
+          enabled: true
+          type: 'Lifecycle'
+          definition: {
+            filters: { blobTypes: ['blockBlob'], prefixMatch: ['${backupContainer}/imports/'] }
+            actions: { baseBlob: { delete: { daysAfterModificationGreaterThan: 7 } } }
+          }
+        }
+        {
           name: 'delete-old-nightly-backups'
           enabled: true
           type: 'Lifecycle'
@@ -221,6 +249,38 @@ resource kbWriter 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
     principalId: appIdentity.properties.principalId
     principalType: 'ServicePrincipal'
+  }
+}
+
+// You upload dumps (imports/), GitHub reads them and writes the nightly backups
+resource backupsAdmin 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(adminObjectId)) {
+  name: guid(dbBackups.id, adminObjectId, roles.storageBlobDataContributor)
+  scope: dbBackups
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
+    principalId: adminObjectId
+    principalType: 'User'
+  }
+}
+
+resource backupsDeployer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(dbBackups.id, deployer.id, roles.storageBlobDataContributor)
+  scope: dbBackups
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
+    principalId: deployer.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// You copy the knowledge-base originals from your PC (phase E guide)
+resource kbAdmin 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(adminObjectId)) {
+  name: guid(kbOriginals.id, adminObjectId, roles.storageBlobDataContributor)
+  scope: kbOriginals
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
+    principalId: adminObjectId
+    principalType: 'User'
   }
 }
 
@@ -393,6 +453,7 @@ output postgresServerName string = postgres.name
 output postgresHost string = postgres.properties.fullyQualifiedDomainName
 output postgresLocation string = postgresLocation
 output postgresAdminLogin string = postgresAdminLogin
+output backupContainer string = backupContainer
 output databaseName string = databaseName
 output redisName string = redis.name
 output appIdentityClientId string = appIdentity.properties.clientId

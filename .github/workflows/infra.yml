@@ -1,6 +1,6 @@
 # Creates / updates the Azure resources from infra/main.bicep (docs/azure_setup.md).
-# Run by hand: Actions -> Infrastructure -> Run workflow. It waits for your approval
-# (GitHub environment "production"), then: checks, preview (what-if), deploy.
+# Runs: by hand (Actions -> Infrastructure -> Run workflow, from main), and as a step of
+# "Deploy to Azure", which passes the new app image. Steps: checks, preview (what-if), deploy.
 name: Infrastructure
 
 on:
@@ -11,6 +11,15 @@ on:
         type: choice
         options: [deploy, preview]
         default: deploy
+  workflow_call:      # from deploy.yml
+    inputs:
+      mode:
+        type: string
+        default: deploy
+      app_image:
+        description: "Image the apps switch to (empty = keep the one that is running)"
+        type: string
+        default: ""
 
 permissions:
   id-token: write   # Azure sign-in with OIDC (no stored Azure password)
@@ -37,6 +46,9 @@ jobs:
 
       - name: Settings present?
         run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run it from the main branch (only reviewed changes reach Azure)."; exit 1
+          fi
           missing=""
           for v in AZURE_CLIENT_ID AZURE_TENANT_ID AZURE_SUBSCRIPTION_ID AZURE_RESOURCE_GROUP ADMIN_OBJECT_ID; do
             [ -n "$(eval echo \${$v:-})" ] || missing="$missing $v"
@@ -59,8 +71,13 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Keep the app image that is running (if any)
+      - name: App image (the new one from Deploy, else the one that is running)
+        env:
+          NEW_IMAGE: ${{ inputs.app_image }}
         run: |
+          if [ -n "${NEW_IMAGE:-}" ]; then
+            echo "APP_IMAGE=$NEW_IMAGE" >> "$GITHUB_ENV"; echo "Switching the apps to $NEW_IMAGE"; exit 0
+          fi
           image=$(az containerapp show -g "$RG" -n lqa-api --query "properties.template.containers[0].image" -o tsv 2>/dev/null || true)
           case "$image" in
             *.azurecr.io/*) echo "APP_IMAGE=$image" >> "$GITHUB_ENV"; echo "Keeping the running image: $image" ;;
@@ -117,6 +134,8 @@ jobs:
             echo "| Storage | \`$(o storageAccountName)\` |"
             echo "| Redis | \`$(o redisName)\` |"
             echo ""
-            echo "Next: enter the secrets in Key Vault (docs/azure_setup.md, step 4)."
+            if [ "$(o usesPlaceholderImage)" = "true" ]; then
+              echo "Next: enter the secrets in Key Vault (docs/azure_setup.md, step 4)."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"

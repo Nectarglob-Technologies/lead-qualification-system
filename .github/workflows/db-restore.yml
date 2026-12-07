@@ -1,0 +1,200 @@
+# Loads a database dump into the Azure database (docs/azure_setup.md, step 5).
+# The file is read from the private storage container "db-backups": a dump of your local
+# database you uploaded (imports/...), or a nightly backup (nightly/...).
+# The Azure database is REPLACED by the file. Run by hand from main, typing RESTORE.
+name: Database restore
+
+on:
+  workflow_dispatch:
+    inputs:
+      blob_path:
+        description: "File in the db-backups container, e.g. imports/lqa_local.dump"
+        required: true
+        default: imports/lqa_local.dump
+      confirm:
+        description: "Type RESTORE (the Azure database is replaced by the file)"
+        required: true
+
+permissions:
+  id-token: write   # Azure sign-in with OIDC
+  contents: read
+
+concurrency:
+  group: database-production
+  cancel-in-progress: false
+
+jobs:
+  restore:
+    name: Restore ${{ inputs.blob_path }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      BLOB: ${{ inputs.blob_path }}
+      RULE: gh-restore-${{ github.run_id }}
+      PGSSLMODE: require
+    steps:
+      - name: Confirmation
+        run: |
+          if [ "${{ inputs.confirm }}" != "RESTORE" ]; then
+            echo "::error::Type RESTORE in the confirm box to replace the Azure database."; exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run it from the main branch."; exit 1
+          fi
+
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource names
+        run: |
+          az deployment group show -g "$RG" -n lqa-infra --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          {
+            echo "PG_SERVER=$(o postgresServerName)"
+            echo "PGHOST=$(o postgresHost)"
+            echo "PGDATABASE=$(o databaseName)"
+            echo "PG_ADMIN=$(o postgresAdminLogin)"
+            echo "KV=$(o keyVaultName)"
+            echo "ST=$(o storageAccountName)"
+            echo "CONTAINER=$(o backupContainer)"
+            echo "APPS=$(o apiAppName) $(o workerAppName) $(o schedulerAppName)"
+          } >> "$GITHUB_ENV"
+
+      - name: Read the passwords from Key Vault (hidden in the log)
+        run: |
+          get() { az keyvault secret show --vault-name "$KV" -n "$1" --query value -o tsv --only-show-errors; }
+          for pair in PG_ADMIN_PW:pg-admin-password LQ_OWNER_PW:db-owner-password LQ_APP_PW:db-app-password; do
+            name=${pair%%:*}; secret=${pair#*:}
+            value=$(get "$secret")
+            if [ -z "$value" ]; then echo "::error::Key Vault secret $secret is missing (docs/azure_setup.md, step 4)."; exit 1; fi
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+
+      - name: PostgreSQL 18 client tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common > /dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null
+          sudo apt-get install -y -qq postgresql-client-18 > /dev/null
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+
+      - name: Download the dump
+        run: |
+          az storage blob download --auth-mode login --account-name "$ST" -c "$CONTAINER" -n "$BLOB" \
+            -f /tmp/restore.dump --only-show-errors -o none
+          pg_restore -l /tmp/restore.dump | sed -n '1,12p'
+          if ! pg_restore -l /tmp/restore.dump | grep -q "SCHEMA - lq "; then
+            echo "::error::$BLOB does not contain the schema lq: is it a dump of the LQA database?"; exit 1
+          fi
+
+      - name: Open the firewall for this runner only
+        run: |
+          ip=$(curl -fsS https://api.ipify.org)
+          az postgres flexible-server firewall-rule create -g "$RG" --server-name "$PG_SERVER" --name "$RULE" \
+            --start-ip-address "$ip" --end-ip-address "$ip" --only-show-errors -o none
+          echo "Temporary rule $RULE for $ip"
+
+      - name: Stop the apps (nothing writes during the restore)
+        run: |
+          for app in $APPS; do
+            id=$(az containerapp show -g "$RG" -n "$app" --query id -o tsv)
+            az rest --method post --uri "https://management.azure.com$id/stop?api-version=2024-03-01" -o none
+            echo "stopped $app"
+          done
+
+      - name: Roles, extensions and database rights (server admin)
+        env:
+          PGUSER: ${{ env.PG_ADMIN }}
+          PGPASSWORD: ${{ env.PG_ADMIN_PW }}
+        run: |
+          psql -v ON_ERROR_STOP=1 -q -v db="$PGDATABASE" -v owner_pw="$LQ_OWNER_PW" -v app_pw="$LQ_APP_PW" <<'SQL'
+          SELECT format('CREATE ROLE %I LOGIN', r) FROM unnest(ARRAY['lq_owner', 'lq_app']) AS r
+           WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) \gexec
+          ALTER ROLE lq_owner LOGIN PASSWORD :'owner_pw';
+          ALTER ROLE lq_app   LOGIN PASSWORD :'app_pw';
+          CREATE EXTENSION IF NOT EXISTS citext;
+          CREATE EXTENSION IF NOT EXISTS pg_trgm;
+          CREATE EXTENSION IF NOT EXISTS vector;
+          REVOKE ALL ON DATABASE :"db" FROM PUBLIC;
+          GRANT CONNECT, CREATE, TEMPORARY ON DATABASE :"db" TO lq_owner;
+          GRANT CONNECT ON DATABASE :"db" TO lq_app;
+          ALTER ROLE lq_owner IN DATABASE :"db" SET search_path = lq, public;
+          ALTER ROLE lq_app   IN DATABASE :"db" SET search_path = lq, public;
+          SQL
+          echo "Roles lq_owner and lq_app ready; extensions citext, pg_trgm, vector."
+
+      - name: Load the dump (as lq_owner, who owns everything in schema lq)
+        env:
+          PGUSER: lq_owner
+          PGPASSWORD: ${{ env.LQ_OWNER_PW }}
+        run: |
+          psql -v ON_ERROR_STOP=1 -q -c "DROP SCHEMA IF EXISTS lq CASCADE"
+          # Extensions and the public schema belong to the server admin (created above)
+          pg_restore -l /tmp/restore.dump \
+            | grep -vE ' EXTENSION - | COMMENT - EXTENSION | SCHEMA - public | COMMENT - SCHEMA public ' > /tmp/restore.list
+          pg_restore --no-owner --no-privileges --exit-on-error --single-transaction \
+            -L /tmp/restore.list -d "$PGDATABASE" /tmp/restore.dump
+          echo "Loaded."
+
+      - name: Rights of lq_app (same rules as sql/04)
+        env:
+          PGUSER: lq_owner
+          PGPASSWORD: ${{ env.LQ_OWNER_PW }}
+        run: |
+          psql -v ON_ERROR_STOP=1 -q <<'SQL'
+          GRANT USAGE ON SCHEMA lq TO lq_app;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES    IN SCHEMA lq TO lq_app;
+          GRANT USAGE, SELECT                  ON ALL SEQUENCES IN SCHEMA lq TO lq_app;
+          GRANT EXECUTE                        ON ALL FUNCTIONS IN SCHEMA lq TO lq_app;
+          ALTER DEFAULT PRIVILEGES FOR ROLE lq_owner IN SCHEMA lq GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO lq_app;
+          ALTER DEFAULT PRIVILEGES FOR ROLE lq_owner IN SCHEMA lq GRANT USAGE, SELECT ON SEQUENCES TO lq_app;
+          ALTER DEFAULT PRIVILEGES FOR ROLE lq_owner IN SCHEMA lq GRANT EXECUTE ON FUNCTIONS TO lq_app;
+          REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON lq.alembic_version FROM lq_app;
+          SQL
+
+      - name: Check the restored data
+        env:
+          PGUSER: lq_app
+          PGPASSWORD: ${{ env.LQ_APP_PW }}
+        run: |
+          q() { psql -v ON_ERROR_STOP=1 -At -c "$1"; }
+          {
+            echo "### Database restored from \`$BLOB\`"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Leads | $(q 'SELECT count(*) FROM lq.lead') |"
+            echo "| Programmes | $(q 'SELECT count(*) FROM lq.programme') |"
+            echo "| Staff users | $(q 'SELECT count(*) FROM lq.staff_user') |"
+            echo "| Templates | $(q 'SELECT count(*) FROM lq.message_template') |"
+            echo "| Knowledge-base documents | $(q 'SELECT count(*) FROM lq.kb_document') |"
+            echo "| Migration version (before Deploy) | $(q 'SELECT version_num FROM lq.alembic_version') |"
+            echo ""
+            echo "Checked as lq_app, the app's own login. Next: Actions -> Deploy to Azure (it upgrades the schema)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+          rm -f /tmp/restore.dump
+
+      - name: Close the firewall
+        if: always()
+        run: |
+          [ -n "${PG_SERVER:-}" ] || exit 0
+          az postgres flexible-server firewall-rule delete -g "$RG" --server-name "$PG_SERVER" --name "$RULE" \
+            --yes --only-show-errors -o none 2>/dev/null || true
+          echo "Rule $RULE removed."
+
+      - name: Start the apps again
+        if: always()
+        run: |
+          [ -n "${APPS:-}" ] || exit 0
+          for app in $APPS; do
+            id=$(az containerapp show -g "$RG" -n "$app" --query id -o tsv 2>/dev/null) || continue
+            az rest --method post --uri "https://management.azure.com$id/start?api-version=2024-03-01" -o none || true
+            echo "started $app"
+          done
