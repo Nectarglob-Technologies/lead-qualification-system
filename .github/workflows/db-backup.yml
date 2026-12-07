@@ -1,0 +1,114 @@
+# Nightly backup of the LQA database (docs/azure_setup.md, step 7).
+# Every night at 01:30 IST, and by hand (Actions -> Database backup -> Run workflow).
+# The dump goes to the private container db-backups/nightly/ (kept 90 days, then deleted
+# automatically). Restore one with the "Database restore" workflow.
+name: Database backup
+
+on:
+  schedule:
+    - cron: "0 20 * * *"   # 20:00 UTC = 01:30 IST (clear of LQA's 02:00 and 03:00 jobs)
+  workflow_dispatch:
+
+permissions:
+  id-token: write   # Azure sign-in with OIDC
+  contents: read
+
+concurrency:
+  group: database-production   # never at the same time as a restore
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Back up lead_qualification
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      RULE: gh-backup-${{ github.run_id }}
+      PGSSLMODE: require
+    steps:
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource names
+        run: |
+          az deployment group show -g "$RG" -n lqa-infra --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          {
+            echo "PG_SERVER=$(o postgresServerName)"
+            echo "PGHOST=$(o postgresHost)"
+            echo "PGDATABASE=$(o databaseName)"
+            echo "KV=$(o keyVaultName)"
+            echo "ST=$(o storageAccountName)"
+            echo "CONTAINER=$(o backupContainer)"
+          } >> "$GITHUB_ENV"
+
+      - name: Is the database server running?
+        id: state
+        run: |
+          state=$(az postgres flexible-server show -g "$RG" -n "$PG_SERVER" --query state -o tsv --only-show-errors)
+          echo "Server $PG_SERVER: $state"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          if [ "$state" != "Ready" ]; then
+            echo "### Backup skipped: the database server is $state (paused?)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Read the password from Key Vault (hidden in the log)
+        if: steps.state.outputs.state == 'Ready'
+        run: |
+          value=$(az keyvault secret show --vault-name "$KV" -n db-owner-password --query value -o tsv --only-show-errors)
+          if [ -z "$value" ]; then echo "::error::Key Vault secret db-owner-password is missing."; exit 1; fi
+          echo "::add-mask::$value"
+          echo "PGPASSWORD=$value" >> "$GITHUB_ENV"
+
+      - name: PostgreSQL 18 client tools
+        if: steps.state.outputs.state == 'Ready'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common > /dev/null
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y > /dev/null
+          sudo apt-get install -y -qq postgresql-client-18 > /dev/null
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+
+      - name: Open the firewall for this runner only
+        if: steps.state.outputs.state == 'Ready'
+        run: |
+          ip=$(curl -fsS https://api.ipify.org)
+          az postgres flexible-server firewall-rule create -g "$RG" --server-name "$PG_SERVER" --name "$RULE" \
+            --start-ip-address "$ip" --end-ip-address "$ip" --only-show-errors -o none
+          echo "Temporary rule $RULE for $ip"
+
+      - name: Dump and upload
+        if: steps.state.outputs.state == 'Ready'
+        env:
+          PGUSER: lq_owner
+        run: |
+          name="lqa-$(date -u +%Y%m%d-%H%M%S).dump"
+          pg_dump -Fc --no-owner --no-privileges -n lq -f "/tmp/$name"
+          size=$(du -h "/tmp/$name" | cut -f1)
+          az storage blob upload --auth-mode login --account-name "$ST" -c "$CONTAINER" \
+            -n "nightly/$name" -f "/tmp/$name" --tier Cool --only-show-errors -o none
+          rm -f "/tmp/$name"
+          {
+            echo "### Database backed up"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| File | \`$CONTAINER/nightly/$name\` |"
+            echo "| Size | $size |"
+            echo "| Kept | 90 days |"
+            echo ""
+            echo "To restore it: Actions -> Database restore, file \`nightly/$name\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Close the firewall
+        if: always() && steps.state.outputs.state == 'Ready'
+        run: |
+          az postgres flexible-server firewall-rule delete -g "$RG" --server-name "$PG_SERVER" --name "$RULE" \
+            --yes --only-show-errors -o none 2>/dev/null || true
+          echo "Rule $RULE removed."

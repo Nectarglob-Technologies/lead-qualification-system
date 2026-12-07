@@ -1,7 +1,7 @@
 # Azure setup (phase D: the resources)
 
 Everything LQA needs in Azure is described in `infra/` (Bicep) and created by the GitHub
-workflow **Infrastructure**. You do steps 1-6 once. After that, a change to the resources is a
+workflow **Infrastructure**. You do steps 1-11 once. After that, a change to the resources is a
 change to `infra/` plus a run of Infrastructure, and a new app version is a run of **Deploy to
 Azure**. Every workflow that changes Azure is started by hand, from `main` only, and the
 destructive ones ask you to type a word (`RESTORE`, `DEPLOY`).
@@ -135,6 +135,108 @@ checks that CI passed for that commit and that the required secrets exist, build
 the container registry, switches the apps to it (through Infrastructure), runs the migrations job
 `lqa-migrate`, then checks `/health/ready` and the web app. The summary shows the app address;
 sign in with your existing staff account. Run it again for every new version.
+
+## 7. Nightly backup (Database backup)
+
+Runs by itself every night at 01:30 IST and writes `db-backups/nightly/lqa-<date>.dump` (kept 90
+days). Run it once by hand to see it work: Actions -> **Database backup** -> Run workflow. The
+summary shows the file name; restore one with **Database restore** (file `nightly/lqa-....dump`).
+While the server is stopped (paused) the backup is skipped.
+
+## Switching a feature on (email, WhatsApp, AI)
+
+Always the same four steps, one feature at a time, each tested before the next:
+
+1. **Secrets** into Key Vault (`--value=` keeps a value that starts with `-` intact):
+   ```powershell
+   $rg = "rg-lqa-prod"
+   $o  = az deployment group show -g $rg -n lqa-infra --query properties.outputs -o json | ConvertFrom-Json
+   $kv = $o.keyVaultName.value
+   az keyvault secret set --vault-name $kv -n <secret-name> --value="<value>" -o none
+   ```
+2. **Settings**: change the feature's lines in `appSettings` in `infra/main.prod.bicepparam`.
+3. **Commit and push**, wait for CI to turn green.
+4. **Deploy to Azure** (`DEPLOY`). It refuses to start when a secret the feature needs is missing.
+
+Checks run inside the worker container. Open a shell there (needs `az extension add --name containerapp`),
+type the check, then `exit`:
+```powershell
+az containerapp exec -g $rg -n lqa-worker --command sh
+```
+Live sending stays off in every step: with `*_LIVE_SEND_ENABLED = 'false'`, WhatsApp and email go
+only to the test numbers and addresses.
+
+## 8. Email (Outlook, with the app's managed identity)
+
+The app signs in to Microsoft Graph as its own identity `id-lqa-<suffix>`: no client secret.
+
+**a. Exchange, once** (Exchange Online PowerShell, `Connect-ExchangeOnline` as an Exchange admin).
+The scope `LQA-Mailbox` already exists (docs/email_outlook.md); the IDs come from
+`$o.appIdentityClientId.value` and `$o.appIdentityPrincipalId.value`:
+
+```powershell
+$appId = "<appIdentityClientId>"
+$objId = "<appIdentityPrincipalId>"
+New-ServicePrincipal -AppId $appId -ObjectId $objId -DisplayName "LQA App Identity"
+New-ManagementRoleAssignment -App $appId -Role "Application Mail.Send"      -CustomResourceScope "LQA-Mailbox"
+New-ManagementRoleAssignment -App $appId -Role "Application Mail.ReadWrite" -CustomResourceScope "LQA-Mailbox"
+Test-ServicePrincipalAuthorization -Identity $appId -Resource <LQA mailbox address> | Format-Table
+```
+
+Both roles must show `InScope = True` (a mailbox outside the scope must show `False`). Exchange can
+take up to an hour to apply new role assignments.
+
+**b. Secrets**: `email-mailbox` (the LQA mailbox address), `email-link-secret` (random, like
+`jwt-secret-key`), `email-test-recipients` and `alert-emails` (comma-separated addresses).
+
+**c. Settings**: `EMAIL_ENABLED: 'true'` (keep `EMAIL_LIVE_SEND_ENABLED: 'false'`). Then push and Deploy.
+
+**d. Check**, in the worker shell: `python scripts/email_worker.py --check`. Then, in the app, send an invitation to a test lead whose address is in `email-test-recipients`.
+Links in the email point at the Azure app address (no tunnel needed). The app registration's client
+secret is no longer used in Azure; it stays only for your PC.
+
+## 9. WhatsApp
+
+**a. Token**: use a **permanent system-user token** (Meta Business Settings -> System users ->
+Generate token, permissions `whatsapp_business_messaging` and `whatsapp_business_management`). The
+temporary token in the developer page expires after 24 hours.
+
+**b. Secrets**: `whatsapp-access-token`, `whatsapp-app-secret` (Meta app -> Settings -> Basic),
+`whatsapp-verify-token` (any long random text you choose; Meta gets the same in step e),
+`whatsapp-test-numbers` (comma-separated, with country code, e.g. `+9198...`).
+
+**c. Settings**: `WHATSAPP_ENABLED: 'true'`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_BUSINESS_ACCOUNT_ID`
+(both from the Meta app's WhatsApp -> API setup page; keep `WHATSAPP_LIVE_SEND_ENABLED: 'false'`).
+Then push and Deploy: the app must be running before Meta checks the webhook.
+
+**d. Meta webhook**: Meta app -> WhatsApp -> Configuration -> Webhook -> Edit: callback URL
+`https://<app address>/webhooks/whatsapp`, verify token = `whatsapp-verify-token` -> Verify and
+save; subscribe to the field `messages`. Meta has one webhook per app: from now on your PC no
+longer receives WhatsApp messages.
+
+**e. Check**: send "Hi" from a test number; within seconds the message appears on the lead in the
+app and LQA answers.
+
+## 10. AI (Azure AI Foundry)
+
+**a. Secret**: `azure-ai-api-key`.
+
+**b. Settings**, the same values as in your `backend\.env`: `AI_PROVIDER: 'foundry'`,
+`AZURE_AI_ENDPOINT`, `AI_CHAT_API`, `AI_CHAT_DEPLOYMENT`, `AI_EMBED_DEPLOYMENT` (optional:
+`AI_DAILY_BUDGET_INR`). Then push and Deploy.
+
+**c. Check**, in the worker shell: `python scripts/ai_check.py`.
+
+**d. Knowledge base**: upload the real documents (brochures, fees, FAQs, scholarships) in the app's
+**Knowledge** page, then ask a test question in the worker shell:
+`python scripts/kb_search.py "What is the MBA fee?"`. Documents uploaded while `AI_PROVIDER` was
+still `fake` have words-only pieces: re-embed them once with `python scripts/kb_reindex.py`.
+
+## 11. Go-live check
+
+In the worker shell: `python scripts/check_go_live.py`. It lists what is ready (OK), what to look at (WARN) and what blocks going live (FAIL). Switching
+`WHATSAPP_LIVE_SEND_ENABLED` / `EMAIL_LIVE_SEND_ENABLED` to `'true'` sends to real students: do it
+only as a separate, deliberate decision after these checks pass.
 
 ## Changing settings later
 

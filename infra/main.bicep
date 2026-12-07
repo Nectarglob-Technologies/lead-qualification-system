@@ -457,4 +457,6 @@ output backupContainer string = backupContainer
 output databaseName string = databaseName
 output redisName string = redis.name
 output appIdentityClientId string = appIdentity.properties.clientId
+output appIdentityPrincipalId string = appIdentity.properties.principalId // Exchange: New-ServicePrincipal -ObjectId
+output appIdentityName string = appIdentity.name
 output usesPlaceholderImage bool = empty(appImage)

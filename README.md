@@ -62,13 +62,14 @@ system-assigned, or `az login` on a developer PC). On Windows keep `KB_STORAGE=l
 `infra/` describes every Azure resource in Bicep: PostgreSQL 18, Azure Managed Redis, Key Vault,
 container registry, storage, Container Apps (API + web app, worker, scheduler, migrations job)
 and logs, in `rg-lqa-prod` (Central India). GitHub signs in to Azure with OIDC (no stored
-password). Workflows, all started by hand from `main`:
+password). Workflows, started by hand from `main` (the backup also runs nightly):
 
 | Workflow | Does |
 |---|---|
 | Infrastructure | creates / updates the Azure resources (`preview` shows the changes only) |
 | Database restore | loads a dump from the `db-backups` container into the Azure database (type `RESTORE`) |
 | Deploy to Azure | builds the image in the registry, switches the apps to it, runs migrations, checks health (type `DEPLOY`) |
+| Database backup | every night 01:30 IST (and by hand): dumps the database to `db-backups/nightly/`, kept 90 days |
 
 One-time setup, the secrets to enter and the first load: [docs/azure_setup.md](docs/azure_setup.md).
 
