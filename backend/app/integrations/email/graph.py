@@ -8,9 +8,9 @@ Reading is limited to the folder named in EMAIL_READ_FOLDER (default "LQA"), fou
 top-level folders or directly under the Inbox. No other folder is ever listed or read, and
 nothing in the mailbox is moved, marked read or deleted.
 
-Outbound calls need EMAIL_ENABLED and EMAIL_LIVE_SEND_ENABLED; outside production they reach
-only EMAIL_TEST_RECIPIENTS. Inject an ``httpx.BaseTransport`` (and a token provider) in
-tests so calls never reach Microsoft.
+Outbound calls need EMAIL_ENABLED and EMAIL_LIVE_SEND_ENABLED; outside production, and in
+production while EMAIL_RECIPIENTS=test, they reach only EMAIL_TEST_RECIPIENTS. Inject an
+``httpx.BaseTransport`` (and a token provider) in tests so calls never reach Microsoft.
 """
 
 from __future__ import annotations
@@ -143,14 +143,26 @@ class GraphMailClient:
     def delta(self, folder_id: str, delta_link: str | None) -> tuple[list[dict], str | None]:
         """New / changed messages of the folder since delta_link (None = from the start)."""
         self._require_enabled()
-        url = delta_link or (
+        fresh = (
             f"{GRAPH}/users/{self._mailbox}/mailFolders/{quote(folder_id, safe='')}"
             f"/messages/delta?$select={MESSAGE_FIELDS}"
         )
+        url = delta_link or fresh
+        restarted = False
         items: list[dict] = []
         new_link = None
         for _page in range(50):  # at most 50 pages per check
-            data = self._call("GET", url, absolute=True) or {}
+            try:
+                data = self._call("GET", url, absolute=True) or {}
+            except EmailError as error:
+                # Graph forgot the saved position (410 Gone: too old, e.g. after a restore or a
+                # long pause). Read the folder again from the start; messages already handled
+                # are recognised by their id and skipped.
+                if error.status == 410 and delta_link and url == delta_link and not restarted:
+                    restarted = True
+                    url = fresh
+                    continue
+                raise
             items.extend(data.get("value", []))
             if data.get("@odata.nextLink"):
                 url = data["@odata.nextLink"]
@@ -187,11 +199,13 @@ class GraphMailClient:
         address = (to or "").strip().lower()
         if not _ADDRESS.fullmatch(address):
             raise EmailError("bad_request", "The recipient is not a valid email address")
-        if not self.settings.is_production and address not in (
+        if self.settings.email_test_only and address not in (
             self.settings.email_test_recipient_list
         ):
             raise EmailError(
-                "not_allowed", "Outside production, emails go only to EMAIL_TEST_RECIPIENTS"
+                "not_allowed",
+                "Emails go only to EMAIL_TEST_RECIPIENTS (outside production, or while "
+                "EMAIL_RECIPIENTS=test)",
             )
 
     def _call(self, method: str, path: str, *, json=None, headers=None, absolute=False):

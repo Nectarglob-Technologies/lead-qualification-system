@@ -163,8 +163,15 @@ type the check, then `exit`:
 ```powershell
 az containerapp exec -g $rg -n lqa-worker --command sh
 ```
-Live sending stays off in every step: with `*_LIVE_SEND_ENABLED = 'false'`, WhatsApp and email go
-only to the test numbers and addresses.
+**Who receives messages in Azure.** `APP_ENV` is `production` there, so two settings decide:
+
+| `*_LIVE_SEND_ENABLED` | `*_RECIPIENTS` | Result |
+|---|---|---|
+| `'false'` | any | nothing is sent (queued messages are cancelled when they get too old) |
+| `'true'` | `'test'` (default) | real messages, but **only** to the test addresses / numbers in Key Vault |
+| `'true'` | `'all'` | every lead: **going live** for real students |
+
+For the tests below use `'true'` + `'test'`. `'all'` is a separate, deliberate go-live decision.
 
 ## 8. Email (Outlook, with the app's managed identity)
 
@@ -189,7 +196,8 @@ take up to an hour to apply new role assignments.
 **b. Secrets**: `email-mailbox` (the LQA mailbox address), `email-link-secret` (random, like
 `jwt-secret-key`), `email-test-recipients` and `alert-emails` (comma-separated addresses).
 
-**c. Settings**: `EMAIL_ENABLED: 'true'` (keep `EMAIL_LIVE_SEND_ENABLED: 'false'`). Then push and Deploy.
+**c. Settings**: `EMAIL_ENABLED: 'true'`, `EMAIL_LIVE_SEND_ENABLED: 'true'`, `EMAIL_RECIPIENTS: 'test'`.
+Then push and Deploy.
 
 **d. Check**, in the worker shell: `python scripts/email_worker.py --check`. Then, in the app, send an invitation to a test lead whose address is in `email-test-recipients`.
 Links in the email point at the Azure app address (no tunnel needed). The app registration's client
@@ -205,8 +213,9 @@ temporary token in the developer page expires after 24 hours.
 `whatsapp-verify-token` (any long random text you choose; Meta gets the same in step e),
 `whatsapp-test-numbers` (comma-separated, with country code, e.g. `+9198...`).
 
-**c. Settings**: `WHATSAPP_ENABLED: 'true'`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_BUSINESS_ACCOUNT_ID`
-(both from the Meta app's WhatsApp -> API setup page; keep `WHATSAPP_LIVE_SEND_ENABLED: 'false'`).
+**c. Settings**: `WHATSAPP_ENABLED: 'true'`, `WHATSAPP_LIVE_SEND_ENABLED: 'true'`,
+`WHATSAPP_RECIPIENTS: 'test'`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_BUSINESS_ACCOUNT_ID` (both from
+the Meta app's WhatsApp -> API setup page).
 Then push and Deploy: the app must be running before Meta checks the webhook.
 
 **d. Meta webhook**: Meta app -> WhatsApp -> Configuration -> Webhook -> Edit: callback URL
@@ -234,9 +243,10 @@ still `fake` have words-only pieces: re-embed them once with `python scripts/kb_
 
 ## 11. Go-live check
 
-In the worker shell: `python scripts/check_go_live.py`. It lists what is ready (OK), what to look at (WARN) and what blocks going live (FAIL). Switching
-`WHATSAPP_LIVE_SEND_ENABLED` / `EMAIL_LIVE_SEND_ENABLED` to `'true'` sends to real students: do it
-only as a separate, deliberate decision after these checks pass.
+In the worker shell: `python scripts/check_go_live.py`. It lists what is ready (OK), what to look at (WARN) and what blocks going live (FAIL); while the
+recipients are `'test'` it warns that only test addresses / numbers receive messages. Going live
+for real students = `WHATSAPP_RECIPIENTS: 'all'` / `EMAIL_RECIPIENTS: 'all'`, push and Deploy: a
+separate, deliberate decision after these checks pass.
 
 ## Changing settings later
 
@@ -255,6 +265,7 @@ adds this to the deployment). Sizes and regions: the parameters at the top of th
 | Settings present? fails | Step 1 has not run for this repository, or the environment is not called `production` |
 | Database restore: `AuthorizationPermissionMismatch` on download | Run **Infrastructure** once after updating `infra/` (it gives GitHub read access to `db-backups`), wait 5 minutes |
 | Deploy: "CI has not passed" | Wait for the CI run of that commit to turn green, then run Deploy again |
+| Email round fails with `HTTP 410` | Graph forgot the saved reading position (old or expired): LQA now starts the folder again by itself; if it repeats, check the `LQA` folder still exists |
 | Deploy: migrations job failed | Azure portal -> rg-lqa-prod -> `lqa-migrate` -> Execution history -> the run -> Console logs |
 
 ## Cost

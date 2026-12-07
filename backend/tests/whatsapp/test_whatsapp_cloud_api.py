@@ -11,6 +11,7 @@ from app.integrations.whatsapp.errors import WhatsAppError
 def live_settings(**overrides):
     values = {
         "app_env": "production",  # calls are intercepted by MockTransport; never reach Meta
+        "whatsapp_recipients": "all",
         "whatsapp_enabled": True,
         "whatsapp_live_send_enabled": True,
         "whatsapp_access_token": "test-token-not-real",
@@ -113,6 +114,22 @@ def test_outside_production_only_test_numbers_receive_live_messages(app_env):
         result = client.send_text("+919876543210", "A test number")
     assert result.provider_message_id == "wamid.test"
     assert len(requests) == 1
+
+
+def test_production_sends_only_to_test_numbers_while_recipients_is_test():
+    requests = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"messages": [{"id": "wamid.test"}]})
+
+    settings = live_settings(whatsapp_recipients="test", whatsapp_test_numbers="+919876543210")
+    with CloudApiClient(settings, transport=httpx.MockTransport(handle)) as client:
+        with pytest.raises(WhatsAppError, match="WHATSAPP_TEST_NUMBERS") as refused:
+            client.send_text("919812345678", "A student")
+        assert refused.value.kind == "not_allowed" and requests == []
+        result = client.send_text("+919876543210", "A test number")
+    assert result.provider_message_id == "wamid.test"
 
 
 @pytest.mark.parametrize("app_env", ["development", "test"])

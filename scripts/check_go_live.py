@@ -57,6 +57,12 @@ def settings_checks(s) -> None:
         check("FAIL", "WhatsApp live sending", "; ".join(problems))
     else:
         ok("WhatsApp live sending")
+    if s.is_production and s.whatsapp_test_only:
+        detail = "only WHATSAPP_TEST_NUMBERS get messages; WHATSAPP_RECIPIENTS=all to go live"
+        check("WARN", "WhatsApp recipients: test numbers only", detail)
+    if s.is_production and s.email_enabled and s.email_test_only:
+        detail = "only EMAIL_TEST_RECIPIENTS receive emails; set EMAIL_RECIPIENTS=all to go live"
+        check("WARN", "Email recipients: test addresses only", detail)
     if s.email_enabled:
         problems = s.email_live_send_problems()
         if problems:

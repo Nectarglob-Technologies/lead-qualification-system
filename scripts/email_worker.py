@@ -6,9 +6,9 @@ Run with:  scripts\\email_worker.ps1 --check      test the set-up: sign-in, mail
            scripts\\email_worker.ps1 --loop       keep running (Ctrl+C to stop)
 
 Each round: emails stuck in 'sending' -> "delivery unknown"; queued emails sent (only when
-EMAIL_LIVE_SEND_ENABLED=true; outside production only to EMAIL_TEST_RECIPIENTS); then the
-EMAIL_READ_FOLDER folder (default LQA) is read from where the last check stopped. No other
-folder is read, and nothing in the mailbox is changed.
+EMAIL_LIVE_SEND_ENABLED=true; outside production, or while EMAIL_RECIPIENTS=test, only to
+EMAIL_TEST_RECIPIENTS); then the EMAIL_READ_FOLDER folder (default LQA) is read from where the
+last check stopped. No other folder is read, and nothing in the mailbox is changed.
 """
 
 from __future__ import annotations

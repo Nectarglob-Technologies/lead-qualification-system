@@ -155,11 +155,13 @@ class CloudApiClient:
             raise WhatsAppError("config", "WhatsApp configuration is incomplete")
 
     def _require_allowed_recipient(self, digits: str) -> None:
-        """Outside production, only WHATSAPP_TEST_NUMBERS can receive a live message."""
-        if self.settings.is_production:
+        """Only WHATSAPP_TEST_NUMBERS can receive a live message outside production, and in
+        production while WHATSAPP_RECIPIENTS=test."""
+        if not self.settings.whatsapp_test_only:
             return
         if "+" + digits not in self.settings.whatsapp_test_number_list:
             raise WhatsAppError(
                 "not_allowed",
-                "Outside production, live WhatsApp messages go only to WHATSAPP_TEST_NUMBERS",
+                "Live WhatsApp messages go only to WHATSAPP_TEST_NUMBERS (outside production, "
+                "or while WHATSAPP_RECIPIENTS=test)",
             )

@@ -83,12 +83,28 @@ def test_sending_is_refused_before_any_call(overrides, to, kind):
     assert calls == []
 
 
-def test_production_sends_to_anyone():
+def test_production_with_recipients_all_sends_to_anyone():
     def handle(request):
         return httpx.Response(201, json={"id": "D1"})
 
-    with client_with(handle, app_env="production", email_test_recipients="") as client:
+    with client_with(
+        handle, app_env="production", email_recipients="all", email_test_recipients=""
+    ) as client:
         assert client.create_draft("student@gmail.com", "s", "h").id == "D1"
+
+
+def test_production_sends_only_to_test_recipients_by_default():
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(201, json={"id": "D1"})
+
+    with client_with(handle, app_env="production") as client:  # EMAIL_RECIPIENTS=test
+        with pytest.raises(EmailError, match="EMAIL_TEST_RECIPIENTS") as refused:
+            client.create_draft("student@gmail.com", "s", "h")
+        assert refused.value.kind == "not_allowed" and calls == []
+        assert client.create_draft("me@gmail.com", "s", "h").id == "D1"
 
 
 def test_draft_failures_are_never_unknown():
@@ -155,6 +171,31 @@ def test_delta_follows_pages_and_returns_the_new_delta_link():
     assert [i["id"] for i in items] == ["m1", "m2"] and link == f"{GRAPH}/delta-token"
     assert "/mailFolders/F-LQA/messages/delta" in urls[0]
     assert "/inbox/messages" not in urls[0]
+
+
+def test_an_expired_delta_link_starts_the_folder_again():
+    urls = []
+
+    def handle(request):
+        urls.append(str(request.url))
+        if "old-token" in str(request.url):
+            return httpx.Response(410, json={"error": {"code": "SyncStateNotFound"}})
+        page = {"value": [{"id": "m1"}], "@odata.deltaLink": f"{GRAPH}/new"}
+        return httpx.Response(200, json=page)
+
+    with client_with(handle) as client:
+        items, link = client.delta("F-LQA", f"{GRAPH}/users/x/messages/delta?$deltatoken=old-token")
+    assert [i["id"] for i in items] == ["m1"] and link == f"{GRAPH}/new"
+    assert len(urls) == 2 and "/mailFolders/F-LQA/messages/delta" in urls[1]
+
+
+def test_a_410_without_a_saved_link_is_an_error():
+    def handle(request):
+        return httpx.Response(410)
+
+    with client_with(handle) as client, pytest.raises(EmailError) as error:
+        client.delta("F-LQA", None)
+    assert error.value.status == 410
 
 
 def test_a_link_outside_graph_is_never_followed():

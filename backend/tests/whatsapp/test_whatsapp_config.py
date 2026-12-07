@@ -76,7 +76,12 @@ def test_test_numbers_and_live_send_problems():
     assert any("WHATSAPP_TEST_NUMBERS" in p for p in no_numbers.whatsapp_live_send_problems())
     assert no_numbers.whatsapp_config_problems() == []
     production = no_numbers.model_copy(update={"app_env": "production"})
-    assert production.whatsapp_live_send_problems() == []
+    assert production.whatsapp_test_only  # WHATSAPP_RECIPIENTS=test by default
+    assert any("WHATSAPP_TEST_NUMBERS" in p for p in production.whatsapp_live_send_problems())
+    everyone = production.model_copy(update={"whatsapp_recipients": "all"})
+    assert not everyone.whatsapp_test_only and everyone.whatsapp_live_send_problems() == []
+    still_test = no_numbers.model_copy(update={"whatsapp_recipients": "all"})
+    assert still_test.whatsapp_test_only  # outside production always test numbers
     off = settings.model_copy(update={"whatsapp_live_send_enabled": False})
     assert "WHATSAPP_LIVE_SEND_ENABLED is false" in off.whatsapp_live_send_problems()
 

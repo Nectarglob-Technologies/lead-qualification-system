@@ -6,8 +6,9 @@ Run with:  scripts\\whatsapp_worker.ps1              one round, then stop
            scripts\\whatsapp_worker.ps1 --review     list messages from unknown numbers
 
 Each round: inbound events -> agent; messages stuck in 'sending' -> "delivery unknown";
-queued messages sent (only when WHATSAPP_LIVE_SEND_ENABLED=true; outside production only to
-WHATSAPP_TEST_NUMBERS); review rows older than WHATSAPP_REVIEW_DAYS lose their text/number.
+queued messages sent (only when WHATSAPP_LIVE_SEND_ENABLED=true; outside production, or while
+WHATSAPP_RECIPIENTS=test, only to WHATSAPP_TEST_NUMBERS); review rows older than
+WHATSAPP_REVIEW_DAYS lose their text/number.
 The background jobs (scripts\\run_worker.ps1 + run_scheduler.ps1) run the same round every
 10 seconds; use this script for a manual round or when the background jobs are not running.
 """

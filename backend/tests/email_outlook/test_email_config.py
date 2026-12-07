@@ -39,4 +39,9 @@ def test_live_sending_outside_production_needs_test_recipients():
     assert ready.email_live_send_problems() == []
     assert ready.email_test_recipient_list == ["me@gmail.com", "x@y.org"]
     production = settings.model_copy(update={"app_env": "production"})
-    assert production.email_live_send_problems() == []
+    assert production.email_test_only  # EMAIL_RECIPIENTS=test by default
+    assert any("EMAIL_TEST_RECIPIENTS" in p for p in production.email_live_send_problems())
+    everyone = production.model_copy(update={"email_recipients": "all"})
+    assert not everyone.email_test_only and everyone.email_live_send_problems() == []
+    still_test = settings.model_copy(update={"email_recipients": "all"})
+    assert still_test.email_test_only  # outside production always test recipients

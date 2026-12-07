@@ -253,9 +253,7 @@ def test_a_failure_while_creating_the_draft_is_not_sent(db_session):
 
 def test_not_a_test_recipient_is_cancelled(db_session):
     lead, _t, queued = _queued(db_session)
-    refused = EmailError(
-        "not_allowed", "Outside production, emails go only to EMAIL_TEST_RECIPIENTS"
-    )
+    refused = EmailError("not_allowed", "Emails go only to EMAIL_TEST_RECIPIENTS")
     _send(db_session, FailFor(lead.email, draft=refused))
     touchpoint = db_session.get(Touchpoint, queued.touchpoint.id)
     assert touchpoint.status == "cancelled" and "EMAIL_TEST_RECIPIENTS" in touchpoint.error

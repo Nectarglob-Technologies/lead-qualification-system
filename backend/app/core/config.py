@@ -162,8 +162,12 @@ class Settings(BaseSettings):
     whatsapp_business_account_id: str = ""
     whatsapp_graph_api_version: str = Field(default="v27.0", pattern=r"^v\d+\.\d+$")
     whatsapp_timeout_seconds: float = Field(default=20, ge=1, le=120)
-    # Outside production, live messages go only to these numbers (comma separated, E.164).
+    # Live messages go only to these numbers (comma separated, E.164) outside production,
+    # and in production while WHATSAPP_RECIPIENTS=test.
     whatsapp_test_numbers: str = ""
+    # Who may receive live messages in production: test = only WHATSAPP_TEST_NUMBERS (safe for
+    # testing in Azure), all = every lead (going live). Outside production always test numbers.
+    whatsapp_recipients: Literal["test", "all"] = "test"
     # A queued message older than this is cancelled instead of being sent late.
     whatsapp_max_queue_minutes: int = Field(default=10, ge=1, le=1440)
     # A message left 'sending' this long is marked "delivery unknown" (never sent again).
@@ -187,8 +191,12 @@ class Settings(BaseSettings):
     email_enabled: bool = False
     # A separate hard gate: nothing is sent unless this is also true.
     email_live_send_enabled: bool = False
-    # Outside production, real emails go only to these addresses (comma separated).
+    # Real emails go only to these addresses (comma separated) outside production, and in
+    # production while EMAIL_RECIPIENTS=test.
     email_test_recipients: str = ""
+    # Who may receive live emails in production: test = only EMAIL_TEST_RECIPIENTS, all = every
+    # lead (going live). Outside production always the test recipients.
+    email_recipients: Literal["test", "all"] = "test"
     graph_tenant_id: str = ""
     graph_client_id: str = ""
     graph_client_secret: SecretStr = SecretStr("")
@@ -458,10 +466,11 @@ class Settings(BaseSettings):
         problems = list(self.whatsapp_config_problems())
         if not self.whatsapp_live_send_enabled:
             problems.append("WHATSAPP_LIVE_SEND_ENABLED is false")
-        if not self.is_production:
+        if self.whatsapp_test_only:
             if not self.whatsapp_test_number_list:
                 problems.append(
-                    "WHATSAPP_TEST_NUMBERS is not set (needed for live sending outside production)"
+                    "WHATSAPP_TEST_NUMBERS is not set (live messages go only to test numbers "
+                    "outside production and while WHATSAPP_RECIPIENTS=test)"
                 )
             elif self.whatsapp_bad_test_numbers:
                 problems.append("WHATSAPP_TEST_NUMBERS has numbers that are not like +919876543210")
@@ -499,9 +508,10 @@ class Settings(BaseSettings):
             problems.append("EMAIL_ENABLED is false")
         if not self.email_live_send_enabled:
             problems.append("EMAIL_LIVE_SEND_ENABLED is false")
-        if not self.is_production and not self.email_test_recipient_list:
+        if self.email_test_only and not self.email_test_recipient_list:
             problems.append(
-                "EMAIL_TEST_RECIPIENTS is not set (needed for live sending outside production)"
+                "EMAIL_TEST_RECIPIENTS is not set (live emails go only to test recipients "
+                "outside production and while EMAIL_RECIPIENTS=test)"
             )
         return problems
 
@@ -530,6 +540,17 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.app_env == "production"
+
+    @property
+    def email_test_only(self) -> bool:
+        """Live emails may reach only EMAIL_TEST_RECIPIENTS (outside production, or
+        EMAIL_RECIPIENTS=test in production)."""
+        return not self.is_production or self.email_recipients == "test"
+
+    @property
+    def whatsapp_test_only(self) -> bool:
+        """Live WhatsApp messages may reach only WHATSAPP_TEST_NUMBERS."""
+        return not self.is_production or self.whatsapp_recipients == "test"
 
     @property
     def docs_enabled(self) -> bool:
