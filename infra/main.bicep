@@ -275,6 +275,7 @@ resource redis 'Microsoft.Cache/redisEnterprise@2025-07-01' = {
   sku: { name: redisSku }
   properties: {
     minimumTlsVersion: '1.2'
+    publicNetworkAccess: 'Enabled' // public, like the database; TLS + access key from Key Vault
     highAvailability: 'Disabled' // only the job queue and locks live here; they rebuild themselves
   }
 }
