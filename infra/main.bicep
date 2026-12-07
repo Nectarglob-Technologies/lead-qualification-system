@@ -328,7 +328,7 @@ resource pgAllowAzure 'Microsoft.DBforPostgreSQL/flexibleServers/firewallRules@2
 }
 
 // ------------------------------------------------------------------ Azure Managed Redis
-resource redis 'Microsoft.Cache/redisEnterprise@2025-07-01' = {
+resource redis 'Microsoft.Cache/redisEnterprise@2026-09-01' = {
   name: names.redis
   location: location
   tags: tags
@@ -340,13 +340,16 @@ resource redis 'Microsoft.Cache/redisEnterprise@2025-07-01' = {
   }
 }
 
-resource redisDb 'Microsoft.Cache/redisEnterprise/databases@2025-07-01' = {
+resource redisDb 'Microsoft.Cache/redisEnterprise/databases@2026-09-01' = {
   parent: redis
   name: 'default'
   properties: {
     clientProtocol: 'Encrypted'
     port: 10000
-    clusteringPolicy: 'EnterpriseCluster' // one endpoint: Celery cannot use a clustered Redis
+    // Non-clustered: one Redis process, no shards. Celery's queue commands use several keys at
+    // once, which a sharded cache refuses (CROSSSLOT), even behind the single Enterprise endpoint.
+    // Fixed at creation: changing it means deleting and recreating the cache.
+    clusteringPolicy: 'NoCluster'
     evictionPolicy: 'NoEviction' // queued jobs are never dropped to make room
     accessKeysAuthentication: 'Enabled'
   }

@@ -131,6 +131,15 @@ jobs:
           o() { jq -r ".$1.value" /tmp/outputs.json; }
           { echo "JOB=$(o migrateJobName)"; echo "API_URL=$(o apiUrl)"; } >> "$GITHUB_ENV"
 
+      - name: Restart the apps (they re-read Key Vault, e.g. a recreated Redis)
+        run: |
+          for app in $(jq -r '.apiAppName.value, .workerAppName.value, .schedulerAppName.value' /tmp/outputs.json); do
+            rev=$(az containerapp revision list -g "$RG" -n "$app" --query "[?properties.active].name | [0]" -o tsv --only-show-errors)
+            [ -n "$rev" ] || continue
+            az containerapp revision restart -g "$RG" -n "$app" --revision "$rev" --only-show-errors -o none
+            echo "restarted $app ($rev)"
+          done
+
       - name: Run the migrations (job lqa-migrate)
         run: |
           execution=$(az containerapp job start -g "$RG" -n "$JOB" --query name -o tsv --only-show-errors)
