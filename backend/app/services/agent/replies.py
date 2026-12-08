@@ -28,6 +28,9 @@ PHRASES: dict[str, dict[str, str]] = {
         "welcome_back": "Welcome back!",
         "not_now": "No problem! We'll check in with you later. Reply here any time.",
         "stop": "Done. You won't get any more messages from us. Take care!",
+        "start_again": (
+            "You're subscribed again on WhatsApp. Reply STOP at any time to stop messages."
+        ),
         "confirm_stop": "Just to check: would you like us to stop messaging you?",
         "stay": "Thanks! Let's continue.",
         "wrong_number": "Sorry for the trouble. We'll remove this number from our list.",
@@ -92,6 +95,10 @@ PHRASES: dict[str, dict[str, str]] = {
             "Koi baat nahi! Hum baad mein aapse baat karenge. Kabhi bhi yahan reply karein."
         ),
         "stop": "Theek hai. Ab aapko humse koi message nahi aayega. Dhyan rakhiye!",
+        "start_again": (
+            "Aap WhatsApp par phir se subscribe ho gaye hain. Messages band karne ke liye kabhi "
+            "bhi STOP reply karein."
+        ),
         "confirm_stop": (
             "Bas confirm kar loon: kya aap chahte hain ki hum message bhejna band karein?"
         ),

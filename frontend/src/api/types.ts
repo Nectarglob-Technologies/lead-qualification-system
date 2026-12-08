@@ -215,6 +215,10 @@ export interface LeadDetail extends LeadSummary {
   source_records: SourceRecord[];
   crm_history: CrmHistoryEntry[];
   known_answers?: KnownAnswer[];
+  /** Why the lead's phone or email is on the do-not-contact list. */
+  suppression_reasons?: string[];
+  /** The student sent START but an admin must lift the opt-out. */
+  start_requested?: boolean;
 }
 
 export interface CommunicationMessage {
@@ -288,6 +292,20 @@ export interface ConsentIn {
   status: "granted" | "withdrawn";
   source?: string;
   note?: string | null;
+}
+
+export type LiftOptOutChannels = "whatsapp" | "email" | "all";
+
+export interface LiftOptOutIn {
+  channels: LiftOptOutChannels;
+  note: string;
+}
+
+export interface LiftOptOutResult {
+  granted: string[];
+  suppression_removed: number;
+  reopened: boolean;
+  lead: LeadDetail;
 }
 
 // --- suppression list -------------------------------------------------------------------

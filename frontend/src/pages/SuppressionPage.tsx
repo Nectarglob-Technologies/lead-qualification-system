@@ -119,7 +119,11 @@ export function SuppressionPage() {
                       <td>
                         <ConfirmButton
                           label="Remove"
-                          question="They may be contacted again. Remove?"
+                          question={
+                            entry.reason === "opted_out"
+                              ? "This only removes the list entry: a lead who sent STOP stays blocked. To allow contact again, use Lift opt-out on the lead's page. Remove anyway?"
+                              : "They may be contacted again. Remove?"
+                          }
                           confirmLabel="Remove"
                           danger
                           disabled={remove.isPending}

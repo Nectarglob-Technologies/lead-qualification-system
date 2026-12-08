@@ -155,6 +155,12 @@ class LeadDetail(LeadSummary):
     known_answers: list[AnswerOut] = Field(
         default_factory=list, description="Current answers, e.g. pre-filled from CRM notes"
     )
+    suppression_reasons: list[str] = Field(
+        default_factory=list, description="Why the lead's phone or email is on the list"
+    )
+    start_requested: bool = Field(
+        default=False, description="The student sent START but an admin must lift the opt-out"
+    )
 
 
 class ProcessIn(_In):
@@ -190,6 +196,20 @@ class ConsentIn(_In):
     status: Literal["granted", "withdrawn"]
     source: str = Field(default="counsellor", min_length=2, max_length=50)
     note: str | None = Field(default=None, max_length=500)
+
+
+class LiftOptOutIn(_In):
+    channels: Literal["whatsapp", "email", "all"]
+    note: str = Field(
+        min_length=10, max_length=500, description="Why contact is allowed again (audited)"
+    )
+
+
+class LiftOptOutOut(BaseModel):
+    granted: list[str]
+    suppression_removed: int
+    reopened: bool
+    lead: LeadDetail
 
 
 class CommunicationMessageOut(BaseModel):

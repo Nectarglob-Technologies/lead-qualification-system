@@ -51,7 +51,8 @@ from app.models.enums import (
     Direction,
     MessageSender,
 )
-from app.services import console_leads, conversation_service, lead_cleaning
+from app.services import console_leads, conversation_service, lead_cleaning, optin_service
+from app.services.agent.replies import phrase
 from app.services.changes import audit
 from app.services.lead_parsing import parse_lead_phone
 
@@ -270,6 +271,70 @@ def _save_without_reply(session, lead, event, touchpoint, text, received_at) -> 
     return message
 
 
+def _start_again(session, lead, touchpoint, text, received_at) -> int:
+    """START after the student's own STOP: WhatsApp consent back, one confirmation queued."""
+    previous = _latest_conversation(session, lead, open_only=False)
+    language = ((previous.agent_state or {}).get("language") if previous else None) or "en"
+    conversation = Conversation(
+        lead_id=lead.id,
+        channel=ConversationChannel.WHATSAPP,
+        status=ConversationStatus.OPEN,
+        agent_state={},
+    )
+    session.add(conversation)
+    session.flush()
+    inbound = Message(
+        conversation_id=conversation.id,
+        lead_id=lead.id,
+        touchpoint_id=touchpoint.id,
+        direction=Direction.INBOUND,
+        sender=MessageSender.STUDENT,
+        content_type=ContentType.TEXT,
+        content=text,
+        payload={"note": "START: WhatsApp consent given again"},
+        created_at=received_at,
+    )
+    session.add(inbound)
+    session.flush()
+    optin_service.apply_start(
+        session,
+        lead,
+        evidence={
+            "conversation_id": conversation.id,
+            "message_id": inbound.id,
+            "channel": ConversationChannel.WHATSAPP,
+            "matched": (text or "").strip()[:40],
+        },
+    )
+    reply = Touchpoint(
+        lead_id=lead.id,
+        channel=ConversationChannel.WHATSAPP,
+        direction=Direction.OUTBOUND,
+        provider=PROVIDER,
+        status="queued",
+    )
+    session.add(reply)
+    session.flush()
+    session.add(
+        Message(
+            conversation_id=conversation.id,
+            lead_id=lead.id,
+            direction=Direction.OUTBOUND,
+            sender=MessageSender.AGENT,
+            content_type=ContentType.TEXT,
+            content=phrase("start_again", language),
+            language=language,
+            touchpoint_id=reply.id,
+        )
+    )
+    now = received_at or datetime.now(UTC)
+    conversation.last_message_at = now
+    conversation.service_window_ends_at = now + conversation_service.WHATSAPP_WINDOW
+    lead.last_inbound_at = max(filter(None, (lead.last_inbound_at, now)))
+    session.flush()
+    return inbound.id
+
+
 def _process_incoming(
     session: Session, event: WhatsAppWebhookEvent, *, settings, gateway=None
 ) -> None:
@@ -294,6 +359,29 @@ def _process_incoming(
     event.touchpoint_id = touchpoint.id
 
     if lead.do_not_contact or lead_cleaning.suppressed(session, lead):
+        if optin_service.is_start_keyword(data.get("text")):
+            refusal = optin_service.start_refusal(session, lead)
+            if refusal is None:
+                event.message_id = _start_again(session, lead, touchpoint, text, received_at)
+                event.payload = {**data, "outcome": "start_again"}
+                return
+            message = _save_without_reply(session, lead, event, touchpoint, text, received_at)
+            message.payload = {
+                "note": "student sent START; an admin must lift the opt-out",
+                "start_request": optin_service.NEEDS_ADMIN,
+                "refused": refusal,
+            }
+            audit(
+                session,
+                "lead",
+                lead.id,
+                "start_refused",
+                None,
+                after={"message_id": message.id, "reason": refusal},
+            )
+            event.message_id = message.id
+            event.payload = {**data, "outcome": "saved_no_reply_start_needs_admin"}
+            return
         event.message_id = _save_without_reply(
             session, lead, event, touchpoint, text, received_at
         ).id

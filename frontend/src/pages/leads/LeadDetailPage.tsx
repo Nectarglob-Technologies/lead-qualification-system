@@ -8,10 +8,17 @@ import {
   exportLeadData,
   getLead,
   getLeadCommunications,
+  liftOptOut,
   listEmailTemplates,
   sendEmailInvitation,
 } from "../../api/endpoints";
-import type { ConsentChannel, ContactCheck, LeadDetail } from "../../api/types";
+import type {
+  ConsentChannel,
+  ContactCheck,
+  LeadDetail,
+  LiftOptOutChannels,
+  LiftOptOutResult,
+} from "../../api/types";
 import { useAuth } from "../../auth/AuthContext";
 import { Badge, PriorityBadge, StatusBadge } from "../../components/Badge";
 import { ErrorMessage } from "../../components/ErrorMessage";
@@ -66,7 +73,19 @@ function Contact({ lead, check }: { lead: LeadDetail; check: ContactCheck | null
       <dt>Language</dt>
       <dd>{lead.preferred_language ?? DASH}</dd>
       <dt>Do not contact</dt>
-      <dd>{lead.do_not_contact ? <Badge tone="bad">Yes</Badge> : "No"}</dd>
+      <dd>
+        {lead.do_not_contact ? <Badge tone="bad">Yes</Badge> : "No"}
+        {(lead.suppression_reasons ?? []).length > 0 && (
+          <div className="muted">
+            On the do-not-contact list: {(lead.suppression_reasons ?? []).map(humanize).join(", ")}
+          </div>
+        )}
+        {lead.start_requested && (
+          <div>
+            <Badge tone="warn">Asked to start again</Badge>
+          </div>
+        )}
+      </dd>
       {lead.next_action_at && (
         <>
           <dt>Next contact</dt>
@@ -122,6 +141,104 @@ function ConsentForm({ leadId }: { leadId: string }) {
       </button>
       <ErrorMessage error={save.error} />
     </form>
+  );
+}
+
+const MIN_NOTE = 10;
+
+/** The latest consent status for a channel ("all" records count for every channel). */
+function latestConsent(lead: LeadDetail, channel: "whatsapp" | "email"): string | null {
+  const records = lead.consents
+    .filter((consent) => consent.channel === channel || consent.channel === "all")
+    .sort((a, b) => a.recorded_at.localeCompare(b.recorded_at) || a.id - b.id);
+  return records.length ? records[records.length - 1].status : null;
+}
+
+function optedOut(lead: LeadDetail): boolean {
+  return (
+    lead.do_not_contact ||
+    (lead.suppression_reasons ?? []).length > 0 ||
+    latestConsent(lead, "whatsapp") === "withdrawn" ||
+    latestConsent(lead, "email") === "withdrawn"
+  );
+}
+
+/** Admins allow contact again after an opt-out, with a note kept in the audit. */
+function LiftOptOutBox({ lead, isAdmin }: { lead: LeadDetail; isAdmin: boolean }) {
+  const queryClient = useQueryClient();
+  const [channels, setChannels] = useState<LiftOptOutChannels>("whatsapp");
+  const [note, setNote] = useState("");
+  const [result, setResult] = useState<LiftOptOutResult | null>(null);
+  const lift = useMutation({
+    mutationFn: () => liftOptOut(lead.id, { channels, note: note.trim() }),
+    onSuccess: (data) => {
+      queryClient.setQueryData(["lead", lead.id], data.lead);
+      queryClient.invalidateQueries({ queryKey: ["leads"] });
+      queryClient.invalidateQueries({ queryKey: ["suppression"] });
+      setResult(data);
+      setNote("");
+    },
+  });
+  const whatsapp = latestConsent(lead, "whatsapp");
+  const email = latestConsent(lead, "email");
+  const ready = note.trim().length >= MIN_NOTE;
+  function onSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (ready) lift.mutate();
+  }
+  return (
+    <>
+      <p>
+        WhatsApp consent: <strong>{humanize(whatsapp ?? "not recorded")}</strong> · Email consent:{" "}
+        <strong>{humanize(email ?? "not recorded")}</strong>
+      </p>
+      {lead.start_requested && (
+        <p>
+          <Badge tone="warn">Asked to start again</Badge> The student sent START on WhatsApp, but it could
+          not be applied automatically (the opt-out did not come only from their own STOP). Check the
+          reason, then lift the opt-out below if contact is allowed.
+        </p>
+      )}
+      <p className="muted">
+        A student can opt in again on WhatsApp by sending START, SUBSCRIBE, UNSTOP or START AGAIN, when
+        the block came only from their own STOP. Email stays off until it is lifted here.
+      </p>
+      {result && (
+        <p role="status">
+          Contact allowed again on {result.granted.map(humanize).join(" and ")}.{" "}
+          {result.suppression_removed} do-not-contact entr{result.suppression_removed === 1 ? "y" : "ies"} removed
+          {result.reopened ? "; the lead is open again" : ""}.
+        </p>
+      )}
+      {isAdmin ? (
+        <form className="filters" onSubmit={onSubmit} aria-label="Lift opt-out">
+          <label className="field inline">
+            <span>Allow contact on</span>
+            <select value={channels} onChange={(event) => setChannels(event.target.value as LiftOptOutChannels)}>
+              <option value="whatsapp">WhatsApp</option>
+              <option value="email">Email</option>
+              <option value="all">WhatsApp and email</option>
+            </select>
+          </label>
+          <label className="field inline grow">
+            <span>Audit note (required: who asked, when and how)</span>
+            <input
+              value={note}
+              minLength={MIN_NOTE}
+              maxLength={500}
+              required
+              onChange={(event) => setNote(event.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={!ready || lift.isPending}>
+            {lift.isPending ? "Saving…" : "Lift opt-out"}
+          </button>
+          <ErrorMessage error={lift.error} />
+        </form>
+      ) : (
+        <p className="muted">Only an admin can lift an opt-out.</p>
+      )}
+    </>
   );
 }
 
@@ -314,6 +431,13 @@ export function LeadDetailPage() {
               <PriorityBreakdown breakdown={data.outreach_priority_breakdown} />
             </section>
           </div>
+
+          {optedOut(data) && (
+            <section className="card">
+              <h2>Opt-out</h2>
+              <LiftOptOutBox lead={data} isAdmin={user?.role === "admin"} />
+            </section>
+          )}
 
           <section className="card">
             <h2>Email invitation</h2>

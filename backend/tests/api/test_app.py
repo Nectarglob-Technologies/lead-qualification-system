@@ -67,6 +67,7 @@ def test_routes_are_registered(build_app):
         "/api/v1/leads/{lead_id}/merge",
         "/api/v1/leads/{lead_id}/not-duplicate",
         "/api/v1/leads/{lead_id}/consent",
+        "/api/v1/leads/{lead_id}/lift-opt-out",
         "/api/v1/suppression",
         "/api/v1/suppression/{entry_id}",
     } <= paths(app)

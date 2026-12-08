@@ -1086,6 +1086,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/leads/{lead_id}/lift-opt-out": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Allow contact again after an opt-out (admins, note required) */
+        post: operations["lift_opt_out_api_v1_leads__lead_id__lift_opt_out_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/leads/{lead_id}/merge": {
         parameters: {
             query?: never;
@@ -4366,10 +4383,21 @@ export interface components {
             source_campaign: string | null;
             /** Source Records */
             source_records: components["schemas"]["SourceRecordOut"][];
+            /**
+             * Start Requested
+             * @description The student sent START but an admin must lift the opt-out
+             * @default false
+             */
+            start_requested?: boolean;
             /** State */
             state: string | null;
             /** Status */
             status: string;
+            /**
+             * Suppression Reasons
+             * @description Why the lead's phone or email is on the list
+             */
+            suppression_reasons?: string[];
         };
         /** LeadEligibilityOut */
         LeadEligibilityOut: {
@@ -4500,6 +4528,29 @@ export interface components {
             programme_code: string | null;
             /** Status */
             status: string;
+        };
+        /** LiftOptOutIn */
+        LiftOptOutIn: {
+            /**
+             * Channels
+             * @enum {string}
+             */
+            channels: "whatsapp" | "email" | "all";
+            /**
+             * Note
+             * @description Why contact is allowed again (audited)
+             */
+            note: string;
+        };
+        /** LiftOptOutOut */
+        LiftOptOutOut: {
+            /** Granted */
+            granted: string[];
+            lead: components["schemas"]["LeadDetail"];
+            /** Reopened */
+            reopened: boolean;
+            /** Suppression Removed */
+            suppression_removed: number;
         };
         /** LiveResponse */
         LiveResponse: {
@@ -11133,6 +11184,68 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unexpected error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    lift_opt_out_api_v1_leads__lead_id__lift_opt_out_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                lead_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LiftOptOutIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LiftOptOutOut"];
+                };
+            };
+            /** @description Not logged in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Admins and managers only */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Invalid input */

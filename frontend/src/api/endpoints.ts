@@ -3,6 +3,8 @@ import { api, type QueryValue } from "./client";
 import type {
   AIStatus,
   ConsentIn,
+  LiftOptOutIn,
+  LiftOptOutResult,
   ConsoleLead,
   ConsoleLeadIn,
   ConsoleTurn,
@@ -174,6 +176,9 @@ export const sendEmailInvitation = (leadId: string, templateCode: string) =>
 
 export const addConsent = (leadId: string, consent: ConsentIn) =>
   api<LeadDetail>(`/leads/${leadId}/consent`, { json: consent });
+
+export const liftOptOut = (leadId: string, body: LiftOptOutIn) =>
+  api<LiftOptOutResult>(`/leads/${leadId}/lift-opt-out`, { json: body });
 
 // --- suppression list -------------------------------------------------------------------
 export const listSuppression = (page: number, q?: string) =>

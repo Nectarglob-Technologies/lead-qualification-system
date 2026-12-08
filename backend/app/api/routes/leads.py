@@ -7,6 +7,7 @@
     POST /api/v1/leads/{id}/merge           merge this lead into another (keeps history)
     POST /api/v1/leads/{id}/not-duplicate   stop suggesting two leads as duplicates
     POST /api/v1/leads/{id}/consent         record consent given or withdrawn
+    POST /api/v1/leads/{id}/lift-opt-out    allow contact again after an opt-out (admins)
     POST /api/v1/leads/{id}/score           score the lead now (Step 20)
     GET  /api/v1/leads/{id}/scores          its score history, newest first
 
@@ -32,6 +33,8 @@ from app.api.schemas.leads import (
     LeadCommunicationsOut,
     LeadDetail,
     LeadSummary,
+    LiftOptOutIn,
+    LiftOptOutOut,
     MergeIn,
     NotDuplicateIn,
     PossibleDuplicateOut,
@@ -54,7 +57,13 @@ from app.models import (
     Touchpoint,
 )
 from app.models.enums import LeadStatus, ScoreTrigger, StaffRole
-from app.services import console_leads, lead_cleaning, lead_pipeline, scoring_service
+from app.services import (
+    console_leads,
+    lead_cleaning,
+    lead_pipeline,
+    optin_service,
+    scoring_service,
+)
 from app.services.catalogue_service import today_in_india
 from app.services.changes import audit
 from app.services.lead_parsing import parse_lead_phone
@@ -69,6 +78,7 @@ router = APIRouter(
     },
 )
 Operator = Annotated[StaffUser, Depends(require_roles(StaffRole.ADMIN, StaffRole.MANAGER))]
+AdminUser = Annotated[StaffUser, Depends(require_roles(StaffRole.ADMIN))]
 MAX_PROCESS = 20000
 
 
@@ -193,6 +203,12 @@ def get_lead(lead_id: uuid.UUID, session: SessionDep, _: Operator) -> LeadDetail
         raise NotFoundError("This is a test lead: open it in the test console.")
     detail = LeadDetail.model_validate(lead)
     detail.known_answers = _answers(session, lead)
+    detail.suppression_reasons = sorted(
+        {entry.reason for entry in optin_service.entries(session, lead)}
+    )
+    detail.start_requested = optin_service.is_blocked(
+        session, lead
+    ) and optin_service.start_requested(session, lead)
     return detail
 
 
@@ -278,6 +294,25 @@ def add_consent(lead_id: uuid.UUID, body: ConsentIn, session: SessionDep, operat
     )
     session.commit()
     return get_lead(lead_id, session, operator)
+
+
+@router.post(
+    "/{lead_id}/lift-opt-out",
+    response_model=LiftOptOutOut,
+    summary="Allow contact again after an opt-out (admins, note required)",
+)
+def lift_opt_out(lead_id: uuid.UUID, body: LiftOptOutIn, session: SessionDep, admin: AdminUser):
+    lead = _real_lead(session, lead_id)
+    result = optin_service.lift_opt_out(
+        session, lead, channels=body.channels, note=body.note, actor=admin
+    )
+    session.commit()
+    return LiftOptOutOut(
+        granted=result.granted,
+        suppression_removed=len(result.removed),
+        reopened=result.reopened,
+        lead=get_lead(lead_id, session, admin),
+    )
 
 
 @router.get(

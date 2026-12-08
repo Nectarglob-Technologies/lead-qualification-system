@@ -6272,6 +6272,12 @@
             "title": "Source Records",
             "type": "array"
           },
+          "start_requested": {
+            "default": false,
+            "description": "The student sent START but an admin must lift the opt-out",
+            "title": "Start Requested",
+            "type": "boolean"
+          },
           "state": {
             "anyOf": [
               {
@@ -6286,6 +6292,14 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "suppression_reasons": {
+            "description": "Why the lead's phone or email is on the list",
+            "items": {
+              "type": "string"
+            },
+            "title": "Suppression Reasons",
+            "type": "array"
           }
         },
         "required": [
@@ -6772,6 +6786,63 @@
           "created_at"
         ],
         "title": "LeadSummary",
+        "type": "object"
+      },
+      "LiftOptOutIn": {
+        "additionalProperties": false,
+        "properties": {
+          "channels": {
+            "enum": [
+              "whatsapp",
+              "email",
+              "all"
+            ],
+            "title": "Channels",
+            "type": "string"
+          },
+          "note": {
+            "description": "Why contact is allowed again (audited)",
+            "maxLength": 500,
+            "minLength": 10,
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "channels",
+          "note"
+        ],
+        "title": "LiftOptOutIn",
+        "type": "object"
+      },
+      "LiftOptOutOut": {
+        "properties": {
+          "granted": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Granted",
+            "type": "array"
+          },
+          "lead": {
+            "$ref": "#/components/schemas/LeadDetail"
+          },
+          "reopened": {
+            "title": "Reopened",
+            "type": "boolean"
+          },
+          "suppression_removed": {
+            "title": "Suppression Removed",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "granted",
+          "suppression_removed",
+          "reopened",
+          "lead"
+        ],
+        "title": "LiftOptOutOut",
         "type": "object"
       },
       "LiveResponse": {
@@ -18767,6 +18838,94 @@
         "summary": "Data access request: everything about a lead",
         "tags": [
           "Reports and privacy"
+        ]
+      }
+    },
+    "/api/v1/leads/{lead_id}/lift-opt-out": {
+      "post": {
+        "operationId": "lift_opt_out_api_v1_leads__lead_id__lift_opt_out_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "lead_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Lead Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LiftOptOutIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiftOptOutOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not logged in"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Admins and managers only"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid input"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unexpected error"
+          }
+        },
+        "security": [
+          {
+            "OAuth2PasswordBearer": []
+          }
+        ],
+        "summary": "Allow contact again after an opt-out (admins, note required)",
+        "tags": [
+          "Leads"
         ]
       }
     },
