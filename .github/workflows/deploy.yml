@@ -133,11 +133,26 @@ jobs:
 
       - name: Restart the apps (they re-read Key Vault, e.g. a recreated Redis)
         run: |
+          # A revision created by this deploy read Key Vault when it started; a restart matters
+          # when only a secret value changed (no new revision). The revision serving now is
+          # latestReadyRevisionName; one being replaced cannot be restarted, which is fine, so
+          # after a retry a failed restart only warns and the deploy goes on.
           for app in $(jq -r '.apiAppName.value, .workerAppName.value, .schedulerAppName.value' /tmp/outputs.json); do
-            rev=$(az containerapp revision list -g "$RG" -n "$app" --query "[?properties.active].name | [0]" -o tsv --only-show-errors)
-            [ -n "$rev" ] || continue
-            az containerapp revision restart -g "$RG" -n "$app" --revision "$rev" --only-show-errors -o none
-            echo "restarted $app ($rev)"
+            restarted=""
+            for attempt in 1 2; do
+              rev=$(az containerapp show -g "$RG" -n "$app" --query properties.latestReadyRevisionName -o tsv --only-show-errors)
+              if [ -n "$rev" ] && az containerapp revision restart -g "$RG" -n "$app" --revision "$rev" \
+                   --only-show-errors -o none 2>/dev/null; then
+                restarted="$rev"
+                break
+              fi
+              sleep 15
+            done
+            if [ -n "$restarted" ]; then
+              echo "restarted $app ($restarted)"
+            else
+              echo "::warning::$app was not restarted (a new revision is still starting; it reads Key Vault itself)."
+            fi
           done
 
       - name: Run the migrations (job lqa-migrate)
