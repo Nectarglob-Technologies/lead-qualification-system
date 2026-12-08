@@ -22,11 +22,11 @@ param appSettings = {
   LOG_LEVEL: 'INFO'
   AGENT_BRAND_NAME: 'Yangpoo'
 
-  AI_PROVIDER: 'fake'
-  AZURE_AI_ENDPOINT: ''
-  AI_CHAT_API: 'anthropic'
-  AI_CHAT_DEPLOYMENT: ''
-  AI_EMBED_DEPLOYMENT: ''
+  AI_PROVIDER:'foundry'
+  AZURE_AI_ENDPOINT:'https://retailai-prod-foundry-pj.services.ai.azure.com'
+  AI_CHAT_API:'openai'
+  AI_CHAT_DEPLOYMENT:'gpt-4.1-mini'
+  AI_EMBED_DEPLOYMENT:'text-embedding-3-small'
 
   CRM_PROVIDER: 'none'
   CRM_WRITE_BACK_ENABLED: 'false'
