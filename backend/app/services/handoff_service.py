@@ -105,6 +105,48 @@ def unread_counts(session: Session, lead_ids: list[uuid.UUID]) -> dict[uuid.UUID
     return counts
 
 
+# The AI's handover note is stored as a record (agent/handover.build_note, plus the
+# analysis summary); the counsellor screen shows it as text.
+def _note_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, list | tuple):
+        return "; ".join(text for item in value if (text := _note_text(item)))
+    if isinstance(value, dict):
+        return "; ".join(f"{k}: {text}" for k, v in value.items() if (text := _note_text(v)))
+    return str(value).strip()
+
+
+def format_handover_note(note: Any) -> str | None:
+    """The handover note as text: a record becomes readable lines (empty parts left out),
+    text stays as it is, no note gives None."""
+    if note is None:
+        return None
+    if not isinstance(note, dict):
+        return _note_text(note) or None
+    lines = []
+
+    def line(label: str, value: Any) -> None:
+        if text := _note_text(value):
+            lines.append(f"{label}: {text}")
+
+    line("Reason", note.get("reason_text") or note.get("reason"))
+    line("Programme", note.get("programme"))
+    line("Preferred time", note.get("preferred_time"))
+    answers = note.get("answers")
+    if isinstance(answers, dict) and any(_note_text(v) for v in answers.values()):
+        lines.append("Answers:")
+        lines.extend(f"- {k}: {text}" for k, v in answers.items() if (text := _note_text(v)))
+    line("Open questions", note.get("open_questions"))
+    line("Objections", note.get("objections"))
+    line("Eligibility", note.get("eligibility_summary") or note.get("eligibility"))
+    line("Summary", note.get("summary"))
+    line("Sentiment", note.get("sentiment"))
+    line("Next best action", note.get("next_best_action_label") or note.get("next_best_action"))
+    line("Student said", note.get("key_facts"))
+    return "\n".join(lines) or None
+
+
 def chat_info(session: Session, lead: Lead) -> dict[str, Any]:
     chat = whatsapp_chat(session, lead.id)
     if chat is None:
@@ -130,7 +172,7 @@ def chat_info(session: Session, lead: Lead) -> dict[str, Any]:
         "window_ends_at": chat.service_window_ends_at,
         "handover_reason": reason,
         "handover_label": HANDOVER_REASONS.get(reason or "", reason),
-        "handover_note": (state.handover or {}).get("note"),
+        "handover_note": format_handover_note((state.handover or {}).get("note")),
         "unread": unread_counts(session, [lead.id]).get(lead.id, 0),
     }
 

@@ -236,6 +236,25 @@ def _login(api_client, user):
     return {"Authorization": f"Bearer {token.json()['access_token']}"}
 
 
+def test_counsellor_sees_the_handover_note_as_text(api_client, db_session, counsellor):
+    priya = counsellor("Priya")
+    lead = _lead(db_session, current_tier="hot")
+    routing_service._assign(db_session, lead, priya, reason="test", settings=SETTINGS)
+    note = {
+        "reason": "asked_for_person",
+        "reason_text": "Asked to talk to a person",
+        "programme": "Online MBA",
+        "answers": {"Budget": "Up to 2 lakh"},
+        "eligibility_summary": "Eligible: graduation meets the 50% minimum",
+    }
+    _chat(db_session, lead, stage="handover", handover={"reason": "asked_for_person", "note": note})
+    detail = api_client.get(f"/api/v1/my-leads/{lead.id}", headers=_login(api_client, priya))
+    assert detail.status_code == 200, detail.text  # was a 500: the record went into a text field
+    text = detail.json()["chat"]["handover_note"]
+    assert text.startswith("Reason: Asked to talk to a person")
+    assert "- Budget: Up to 2 lakh" in text and "Eligibility: Eligible" in text
+
+
 def test_chat_api_and_counts(api_client, db_session, counsellor, make_staff):
     priya = counsellor("Priya")
     other = counsellor("Other")
