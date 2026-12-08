@@ -2,12 +2,15 @@
 # Every night at 01:30 IST, and by hand (Actions -> Database backup -> Run workflow).
 # The dump goes to the private container db-backups/nightly/ (kept 90 days, then deleted
 # automatically). Restore one with the "Database restore" workflow.
+# Pause runs it first. While LQA is paused there is nothing to back up; instead, if Azure has
+# started the stopped server again (it does that after 7 days), it is stopped again.
 name: Database backup
 
 on:
   schedule:
     - cron: "0 20 * * *"   # 20:00 UTC = 01:30 IST (clear of LQA's 02:00 and 03:00 jobs)
   workflow_dispatch:
+  workflow_call:      # from pause.yml
 
 permissions:
   id-token: write   # Azure sign-in with OIDC
@@ -52,10 +55,25 @@ jobs:
         id: state
         run: |
           state=$(az postgres flexible-server show -g "$RG" -n "$PG_SERVER" --query state -o tsv --only-show-errors)
-          echo "Server $PG_SERVER: $state"
+          lqa=$(az group show -n "$RG" --query 'tags."lqa-state"' -o tsv --only-show-errors 2>/dev/null || true)
+          echo "Server $PG_SERVER: $state; LQA: ${lqa:-running}"
+          if [ "$lqa" = "paused" ]; then
+            if [ "$state" = "Ready" ]; then
+              # Azure starts a stopped server again after 7 days: stop it again
+              if az postgres flexible-server stop -g "$RG" -n "$PG_SERVER" --only-show-errors -o none; then
+                echo "### LQA is paused: Azure had started the database server again, it is stopped again" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::warning::LQA is paused but the database server could not be stopped (busy, e.g. maintenance). Tonight's run tries again; or stop it in the portal."
+              fi
+            else
+              echo "### LQA is paused: no backup (the database server is $state)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo "state=paused" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "state=$state" >> "$GITHUB_OUTPUT"
           if [ "$state" != "Ready" ]; then
-            echo "### Backup skipped: the database server is $state (paused?)" >> "$GITHUB_STEP_SUMMARY"
+            echo "### Backup skipped: the database server is $state" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Read the password from Key Vault (hidden in the log)

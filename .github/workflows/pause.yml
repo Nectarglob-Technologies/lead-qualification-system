@@ -1,0 +1,154 @@
+# Pauses LQA while it is not in use (docs/azure_setup.md, "Pause and resume"). By hand from
+# main, typing PAUSE.
+#   1. backup   a fresh database backup (the Database backup workflow); Pause stops if it fails
+#   2. pause    marks the resource group lqa-state=paused (Deploy and Infrastructure then refuse),
+#               stops the three apps, deletes Redis and the registry, stops PostgreSQL
+# Kept: the database (data and storage), Key Vault, storage (KB files, backups), logs, identities.
+# While paused: WhatsApp messages from students are lost (Meta cannot deliver the webhook); emails
+# stay in the mailbox and are read after Resume. The nightly backup stops the server again if
+# Azure starts it (it does that after 7 days). Safe to run again if a step failed.
+name: Pause
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type PAUSE"
+        required: true
+
+permissions:
+  id-token: write   # Azure sign-in with OIDC
+  contents: read
+
+concurrency:
+  group: lifecycle-production   # never at the same time as Resume
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirmation and branch
+        run: |
+          if [ "${{ inputs.confirm }}" != "PAUSE" ]; then
+            echo "::error::Type PAUSE in the confirm box."; exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run it from the main branch."; exit 1
+          fi
+
+  backup:
+    name: Back up the database first
+    needs: checks
+    uses: ./.github/workflows/db-backup.yml
+    secrets: inherit
+
+  pause:
+    name: Stop and delete
+    needs: backup
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      API: 2026-01-01   # Microsoft.App API version for the start / stop actions
+    steps:
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource names
+        run: |
+          az extension add --name containerapp --upgrade --only-show-errors
+          az deployment group show -g "$RG" -n lqa-infra --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          {
+            echo "APPS=$(o schedulerAppName) $(o workerAppName) $(o apiAppName)"
+            echo "JOB=$(o migrateJobName)"
+            echo "PG_SERVER=$(o postgresServerName)"
+            echo "REDIS=$(o redisName)"
+            echo "ACR=$(o registryName)"
+          } >> "$GITHUB_ENV"
+          echo "RG_ID=$(az group show -n "$RG" --query id -o tsv)" >> "$GITHUB_ENV"
+
+      - name: Mark LQA as paused (Deploy and Infrastructure refuse from now on)
+        run: |
+          az tag update --resource-id "$RG_ID" --operation Merge --tags lqa-state=paused \
+            --only-show-errors -o none
+          echo "Resource group $RG: lqa-state=paused"
+
+      - name: No migrations running?
+        run: |
+          running=$(az containerapp job execution list -g "$RG" -n "$JOB" \
+            --query "[?properties.status=='Running'] | length(@)" -o tsv --only-show-errors)
+          if [ "${running:-0}" != "0" ]; then
+            echo "::error::The migrations job $JOB is running. Wait for it to finish, then run Pause again."
+            exit 1
+          fi
+
+      - name: Stop the apps (scheduler, worker, API)
+        run: |
+          sub=$(az account show --query id -o tsv)
+          for app in $APPS; do
+            az rest --method post --only-show-errors -o none \
+              --url "/subscriptions/$sub/resourceGroups/$RG/providers/Microsoft.App/containerApps/$app/stop?api-version=$API"
+            for i in $(seq 1 30); do
+              status=$(az containerapp show -g "$RG" -n "$app" --query properties.runningStatus -o tsv --only-show-errors)
+              [ "$status" = "Stopped" ] && break
+              sleep 10
+            done
+            echo "$app: $status"
+            if [ "$status" != "Stopped" ]; then
+              echo "::error::$app did not stop (status $status). Run Pause again."; exit 1
+            fi
+          done
+
+      - name: Delete Redis (it bills while it exists; Resume creates it again)
+        run: |
+          if az resource show -g "$RG" -n "$REDIS" --resource-type Microsoft.Cache/redisEnterprise \
+               --only-show-errors -o none 2>/dev/null; then
+            az resource delete -g "$RG" -n "$REDIS" --resource-type Microsoft.Cache/redisEnterprise \
+              --only-show-errors -o none
+            echo "Deleted $REDIS"
+          else
+            echo "$REDIS is already deleted"
+          fi
+
+      - name: Delete the container registry (Resume builds the image again from main)
+        run: |
+          if az acr show -n "$ACR" -g "$RG" --only-show-errors -o none 2>/dev/null; then
+            az acr delete -n "$ACR" -g "$RG" --yes --only-show-errors -o none
+            echo "Deleted $ACR"
+          else
+            echo "$ACR is already deleted"
+          fi
+
+      - name: Stop PostgreSQL (data and storage are kept)
+        run: |
+          state=$(az postgres flexible-server show -g "$RG" -n "$PG_SERVER" --query state -o tsv --only-show-errors)
+          if [ "$state" = "Ready" ]; then
+            az postgres flexible-server stop -g "$RG" -n "$PG_SERVER" --only-show-errors -o none
+            state=$(az postgres flexible-server show -g "$RG" -n "$PG_SERVER" --query state -o tsv --only-show-errors)
+          fi
+          echo "$PG_SERVER: $state"
+          if [ "$state" != "Stopped" ]; then
+            echo "::error::$PG_SERVER is $state, not Stopped. Run Pause again in a few minutes."; exit 1
+          fi
+          {
+            echo "### LQA is paused"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Apps | stopped: $APPS |"
+            echo "| Redis | deleted ($REDIS) |"
+            echo "| Container registry | deleted ($ACR) |"
+            echo "| PostgreSQL | stopped ($PG_SERVER), data kept |"
+            echo "| Kept | Key Vault, storage (KB files, backups), logs |"
+            echo ""
+            echo "WhatsApp messages sent to LQA now are lost; emails wait in the mailbox."
+            echo "To start again: Actions -> Resume (type RESUME)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"

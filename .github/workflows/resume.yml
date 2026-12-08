@@ -1,0 +1,230 @@
+# Starts LQA again after Pause (docs/azure_setup.md, "Pause and resume"). By hand from main,
+# typing RESUME. It also deploys this commit of main (CI must have passed for it).
+#   1. start    lqa-state=resuming, PostgreSQL started
+#   2. base     Infrastructure without the apps: Redis, the registry and their access come back
+#               (the new Redis key goes to Key Vault as redis-url)
+#   3. build    the image is built in the new registry
+#   4. apps     Infrastructure switches the (still stopped) apps to that image
+#   5. finish   migrations, the apps are started, health check, the paused mark is removed
+# Safe to run again if a step failed.
+name: Resume
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type RESUME"
+        required: true
+
+permissions:
+  id-token: write   # Azure sign-in with OIDC
+  contents: read
+  actions: read     # to see that CI passed for this commit
+
+concurrency:
+  group: lifecycle-production   # never at the same time as Pause
+  cancel-in-progress: false
+
+jobs:
+  start:
+    name: Start the database
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+    steps:
+      - name: Confirmation and branch
+        run: |
+          if [ "${{ inputs.confirm }}" != "RESUME" ]; then
+            echo "::error::Type RESUME in the confirm box."; exit 1
+          fi
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Run it from the main branch."; exit 1
+          fi
+
+      - name: CI passed for this commit?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '.total_count')
+          if [ "${n:-0}" -lt 1 ]; then
+            echo "::error::CI has not passed for commit ${GITHUB_SHA::7}. Wait for the CI run to turn green, then run Resume again."
+            exit 1
+          fi
+
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Paused?
+        run: |
+          state=$(az group show -n "$RG" --query 'tags."lqa-state"' -o tsv --only-show-errors)
+          if [ -z "$state" ]; then
+            echo "::error::LQA is not paused. To deploy a new version, run Deploy to Azure."; exit 1
+          fi
+          # "resuming" keeps the nightly backup from stopping the server again during this run
+          az tag update --resource-id "$(az group show -n "$RG" --query id -o tsv)" --operation Merge \
+            --tags lqa-state=resuming --only-show-errors -o none
+          echo "LQA was $state; now resuming"
+
+      - name: Start PostgreSQL
+        run: |
+          server=$(az deployment group show -g "$RG" -n lqa-infra --query properties.outputs.postgresServerName.value -o tsv)
+          state=$(az postgres flexible-server show -g "$RG" -n "$server" --query state -o tsv --only-show-errors)
+          if [ "$state" = "Stopped" ]; then
+            az postgres flexible-server start -g "$RG" -n "$server" --only-show-errors -o none
+          fi
+          for i in $(seq 1 60); do
+            state=$(az postgres flexible-server show -g "$RG" -n "$server" --query state -o tsv --only-show-errors)
+            [ "$state" = "Ready" ] && break
+            echo "try $i: $state"; sleep 15
+          done
+          echo "$server: $state"
+          [ "$state" = "Ready" ] || { echo "::error::$server is $state, not Ready. Run Resume again."; exit 1; }
+
+  base:
+    name: Recreate Redis and the registry
+    needs: start
+    uses: ./.github/workflows/infra.yml
+    with:
+      mode: deploy
+      apps: "false"
+      resuming: "true"
+    secrets: inherit
+
+  build:
+    name: Build the image
+    needs: base
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build the image in Azure Container Registry
+        id: build
+        run: |
+          az deployment group show -g "$RG" -n lqa-infra-base --query properties.outputs -o json > /tmp/outputs.json
+          acr=$(jq -r '.registryName.value' /tmp/outputs.json)
+          server=$(jq -r '.registryLoginServer.value' /tmp/outputs.json)
+          tag="lqa:${GITHUB_SHA::12}"
+          az acr build -r "$acr" -t "$tag" -t lqa:latest --platform linux/amd64 --only-show-errors .
+          echo "image=$server/$tag" >> "$GITHUB_OUTPUT"
+          echo "Built $server/$tag"
+
+  apps:
+    name: Switch the apps to the new image
+    needs: build
+    uses: ./.github/workflows/infra.yml
+    with:
+      mode: deploy
+      app_image: ${{ needs.build.outputs.image }}
+      resuming: "true"
+    secrets: inherit
+
+  finish:
+    name: Migrate, start the apps and check health
+    needs: [build, apps]
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      API: 2026-01-01   # Microsoft.App API version for the start / stop actions
+    steps:
+      - name: Azure sign-in (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Read the resource names
+        run: |
+          az extension add --name containerapp --upgrade --only-show-errors
+          az deployment group show -g "$RG" -n lqa-infra --query properties.outputs -o json > /tmp/outputs.json
+          o() { jq -r ".$1.value" /tmp/outputs.json; }
+          {
+            echo "APPS=$(o apiAppName) $(o workerAppName) $(o schedulerAppName)"
+            echo "JOB=$(o migrateJobName)"
+            echo "API_URL=$(o apiUrl)"
+          } >> "$GITHUB_ENV"
+
+      - name: Run the migrations (job lqa-migrate)
+        run: |
+          execution=$(az containerapp job start -g "$RG" -n "$JOB" --query name -o tsv --only-show-errors)
+          echo "Started $execution"
+          for i in $(seq 1 90); do
+            status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$execution" \
+              --query properties.status -o tsv --only-show-errors)
+            echo "try $i: $status"
+            case "$status" in
+              Succeeded) echo "Migrations done."; exit 0 ;;
+              Failed|Stopped|Degraded)
+                echo "::error::The migrations job ended with '$status'. Its log: Azure portal -> $RG -> $JOB -> Execution history -> $execution -> Console logs."
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::The migrations job did not finish within 15 minutes."; exit 1
+
+      - name: Start the apps (API, worker, scheduler)
+        run: |
+          sub=$(az account show --query id -o tsv)
+          for app in $APPS; do
+            az rest --method post --only-show-errors -o none \
+              --url "/subscriptions/$sub/resourceGroups/$RG/providers/Microsoft.App/containerApps/$app/start?api-version=$API"
+            for i in $(seq 1 30); do
+              status=$(az containerapp show -g "$RG" -n "$app" --query properties.runningStatus -o tsv --only-show-errors)
+              [ "$status" = "Running" ] && break
+              sleep 10
+            done
+            echo "$app: $status"
+            if [ "$status" != "Running" ]; then
+              echo "::error::$app did not start (status $status). Run Resume again."; exit 1
+            fi
+          done
+
+      - name: Health check
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS "$API_URL/health/ready" > /dev/null; then break; fi
+            echo "try $i: not ready yet"; sleep 10
+          done
+          health=$(curl -fsS "$API_URL/health")
+          echo "$health" | jq .
+          curl -fsS "$API_URL/" | grep -q '<div id="root">'
+          echo "HEALTH<<EOF" >> "$GITHUB_ENV"; echo "$health" >> "$GITHUB_ENV"; echo "EOF" >> "$GITHUB_ENV"
+
+      - name: Remove the paused mark
+        run: |
+          az tag update --resource-id "$(az group show -n "$RG" --query id -o tsv)" --operation Delete \
+            --tags lqa-state=resuming --only-show-errors -o none
+          {
+            echo "### LQA is running again"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| App | $API_URL |"
+            echo "| Image | \`${{ needs.build.outputs.image }}\` |"
+            echo "| Database | $(echo "$HEALTH" | jq -r '.checks.database.ok') |"
+            echo "| Redis | $(echo "$HEALTH" | jq -r '.checks.redis.ok') |"
+            echo "| Migration version | $(echo "$HEALTH" | jq -r '.migration_version') |"
+            echo ""
+            echo "Replies queued before the pause are not sent late (the queue-age rule cancels them)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"

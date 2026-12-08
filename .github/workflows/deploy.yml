@@ -73,6 +73,14 @@ jobs:
           o() { jq -r ".$1.value" /tmp/outputs.json; }
           { echo "ACR=$(o registryName)"; echo "ACR_SERVER=$(o registryLoginServer)"; echo "KV=$(o keyVaultName)"; } >> "$GITHUB_ENV"
 
+      - name: Not paused?
+        run: |
+          state=$(az group show -n "$RG" --query 'tags."lqa-state"' -o tsv 2>/dev/null || true)
+          if [ -n "$state" ]; then
+            echo "::error::LQA is $state (the database is stopped, Redis and the registry are deleted). Run the Resume workflow: it also deploys the latest main."
+            exit 1
+          fi
+
       - name: Required Key Vault secrets present?
         run: |
           az bicep install --only-show-errors

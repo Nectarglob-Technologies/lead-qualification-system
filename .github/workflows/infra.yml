@@ -1,6 +1,8 @@
 # Creates / updates the Azure resources from infra/main.bicep (docs/azure_setup.md).
 # Runs: by hand (Actions -> Infrastructure -> Run workflow, from main), and as a step of
-# "Deploy to Azure", which passes the new app image. Steps: checks, preview (what-if), deploy.
+# "Deploy to Azure", which passes the new app image, and of "Resume" (twice: first without the
+# container apps, then with the new image). Refuses while LQA is paused, unless Resume calls it.
+# Steps: checks, preview (what-if), deploy.
 name: Infrastructure
 
 on:
@@ -20,6 +22,14 @@ on:
         description: "Image the apps switch to (empty = keep the one that is running)"
         type: string
         default: ""
+      apps:
+        description: "false = everything except the container apps (Resume, while they are stopped)"
+        type: string
+        default: "true"
+      resuming:
+        description: "true only from Resume (allowed while LQA is paused)"
+        type: string
+        default: "false"
 
 permissions:
   id-token: write   # Azure sign-in with OIDC (no stored Azure password)
@@ -37,7 +47,11 @@ jobs:
     timeout-minutes: 60
     env:
       RG: ${{ vars.AZURE_RESOURCE_GROUP }}
-      DEPLOYMENT: lqa-infra
+      # Resume's first pass (no apps) uses its own deployment name, so the outputs of lqa-infra
+      # that Deploy, Backup and Restore read keep the app names
+      DEPLOYMENT: ${{ inputs.apps == 'false' && 'lqa-infra-base' || 'lqa-infra' }}
+      DEPLOY_APPS: ${{ inputs.apps == 'false' && 'false' || 'true' }}
+      RESUMING: ${{ inputs.resuming == 'true' && 'true' || 'false' }}
       PARAMS: infra/main.prod.bicepparam
       PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}
       ADMIN_OBJECT_ID: ${{ vars.ADMIN_OBJECT_ID }}
@@ -71,10 +85,21 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      - name: Not paused?
+        run: |
+          state=$(az group show -n "$RG" --query 'tags."lqa-state"' -o tsv 2>/dev/null || true)
+          if [ -n "$state" ] && [ "$RESUMING" != "true" ]; then
+            echo "::error::LQA is $state (the database is stopped, Redis and the registry are deleted). Run the Resume workflow instead."
+            exit 1
+          fi
+
       - name: App image (the new one from Deploy, else the one that is running)
         env:
           NEW_IMAGE: ${{ inputs.app_image }}
         run: |
+          if [ "$DEPLOY_APPS" = "false" ]; then
+            echo "Container apps are left as they are (Resume, first pass)."; exit 0
+          fi
           if [ -n "${NEW_IMAGE:-}" ]; then
             echo "APP_IMAGE=$NEW_IMAGE" >> "$GITHUB_ENV"; echo "Switching the apps to $NEW_IMAGE"; exit 0
           fi
@@ -113,13 +138,15 @@ jobs:
 
       - name: Preview (what-if)
         run: |
-          az deployment group what-if -g "$RG" -n "$DEPLOYMENT" -p "$PARAMS" --only-show-errors \
+          extra=""; [ "$DEPLOY_APPS" = "false" ] && extra="deployApps=false"
+          az deployment group what-if -g "$RG" -n "$DEPLOYMENT" -p "$PARAMS" ${extra:+-p "$extra"} --only-show-errors \
             --exclude-change-types NoChange Ignore
 
       - name: Deploy
         if: inputs.mode == 'deploy'
         run: |
-          az deployment group create -g "$RG" -n "$DEPLOYMENT" -p "$PARAMS" \
+          extra=""; [ "$DEPLOY_APPS" = "false" ] && extra="deployApps=false"
+          az deployment group create -g "$RG" -n "$DEPLOYMENT" -p "$PARAMS" ${extra:+-p "$extra"} \
             --only-show-errors --query properties.outputs -o json > /tmp/outputs.json
           o() { jq -r ".$1.value" /tmp/outputs.json; }
           {
@@ -134,7 +161,9 @@ jobs:
             echo "| Storage | \`$(o storageAccountName)\` |"
             echo "| Redis | \`$(o redisName)\` |"
             echo ""
-            if [ "$(o usesPlaceholderImage)" = "true" ]; then
+            if [ "$DEPLOY_APPS" = "false" ]; then
+              echo "First pass of Resume: Redis, the registry and their access are back; the apps come next."
+            elif [ "$(o usesPlaceholderImage)" = "true" ]; then
               echo "Next: enter the secrets in Key Vault (docs/azure_setup.md, step 4)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

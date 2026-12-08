@@ -1,7 +1,7 @@
 # Azure setup (phase D: the resources)
 
 Everything LQA needs in Azure is described in `infra/` (Bicep) and created by the GitHub
-workflow **Infrastructure**. You do steps 1-11 once. After that, a change to the resources is a
+workflow **Infrastructure**. You do steps 1-11 once (step 12 is for pausing). After that, a change to the resources is a
 change to `infra/` plus a run of Infrastructure, and a new app version is a run of **Deploy to
 Azure**. Every workflow that changes Azure is started by hand, from `main` only, and the
 destructive ones ask you to type a word (`RESTORE`, `DEPLOY`).
@@ -248,6 +248,36 @@ recipients are `'test'` it warns that only test addresses / numbers receive mess
 for real students = `WHATSAPP_RECIPIENTS: 'all'` / `EMAIL_RECIPIENTS: 'all'`, push and Deploy: a
 separate, deliberate decision after these checks pass.
 
+## 12. Pause and resume (when LQA is not in use)
+
+**Pause**: GitHub -> Actions -> **Pause** -> Run workflow (branch `main`, type `PAUSE`). It
+1. takes a fresh database backup (the Database backup workflow); if that fails, nothing is paused
+2. marks the resource group `lqa-state=paused`: **Deploy** and **Infrastructure** refuse from now on
+3. stops `lqa-scheduler`, `lqa-worker` and `lqa-api`
+4. deletes Redis and the container registry (both bill while they exist)
+5. stops PostgreSQL (data and storage are kept)
+
+Kept while paused: the database, Key Vault, storage (KB files, backups), logs and identities.
+Azure starts a stopped PostgreSQL server again after 7 days; the nightly backup run sees the
+`paused` mark and stops it again (so it runs at most about a day). While paused:
+
+| | |
+|---|---|
+| WhatsApp messages from students | **lost**: Meta cannot reach the stopped API and gives up. Pause only when no campaign is running |
+| Emails to the LQA mailbox | wait in the mailbox; read after Resume |
+| Replies queued before the pause | not sent late after Resume (cancelled by the queue-age rule) |
+| The app address | does not answer |
+
+**Resume**: Actions -> **Resume** -> Run workflow (branch `main`, type `RESUME`). CI must have
+passed for that commit: Resume deploys the latest `main`, like Deploy. It starts PostgreSQL,
+recreates Redis and the registry (Infrastructure without the apps; the new Redis key goes to Key
+Vault), builds the image, switches the apps to it, runs the migrations, starts the apps, checks
+health and removes the mark. Most of the time is creating Redis. Pause and Resume are safe to
+run again when a step failed.
+
+Check that it worked: the Resume summary shows Database `true` and Redis `true`; sign in to the
+app; in Cost Management the Redis and registry costs stop on the days LQA is paused.
+
 ## Changing settings later
 
 Non-secret settings: edit `appSettings` in `infra/main.prod.bicepparam`, commit, push, run
@@ -266,11 +296,16 @@ adds this to the deployment). Sizes and regions: the parameters at the top of th
 | Database restore: `AuthorizationPermissionMismatch` on download | Run **Infrastructure** once after updating `infra/` (it gives GitHub read access to `db-backups`), wait 5 minutes |
 | Deploy: "CI has not passed" | Wait for the CI run of that commit to turn green, then run Deploy again |
 | Email round fails with `HTTP 410` | Graph forgot the saved reading position (old or expired): LQA now starts the folder again by itself; if it repeats, check the `LQA` folder still exists |
+| Deploy or Infrastructure: "LQA is paused" | Run **Resume** (it also deploys the latest `main`) |
+| Pause: an app "did not stop", or PostgreSQL is not Stopped | Wait a few minutes (Azure is busy, e.g. maintenance), run Pause again |
+| Resume fails at "Recreate Redis and the registry" with an error about `deployApps` or the parameters | The Azure CLI on the runner did not accept the extra parameter: send the log; the apps are still stopped and the data is safe |
+| Resume: an app "did not start" | Run Resume again; if it repeats, Azure portal -> the app -> Revisions and replicas -> the latest revision's Console logs |
 | Deploy: migrations job failed | Azure portal -> rg-lqa-prod -> `lqa-migrate` -> Execution history -> the run -> Console logs |
 
 ## Cost
 
 Roughly, per month while running: PostgreSQL B1ms with 32 GB, Azure Managed Redis B0, the API
 and worker always on (0.5 vCPU each) plus a small scheduler, registry Basic, a few GB of logs.
-Check the real figures in Cost Management after the first days. Pause / resume (phase G) stops
-the apps and the server and deletes Redis and the registry while LQA is not in use.
+Check the real figures in Cost Management after the first days. While paused (step 12) only
+the database storage and its backups, Key Vault, the storage account and a little logging cost
+money; the apps, the database server's compute, Redis and the registry cost nothing.

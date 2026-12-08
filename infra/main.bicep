@@ -31,6 +31,9 @@ param redisSku string = 'Balanced_B0'
 @description('Container image, e.g. crlqa1234.azurecr.io/lqa:<commit>. Empty = sample placeholder image')
 param appImage string = ''
 
+@description('false = everything except the container apps (Resume recreates Redis and the registry first, while the apps stay stopped)')
+param deployApps bool = true
+
 @description('Object ID of the person who enters the secrets (gets Key Vault Secrets Officer). Empty = nobody')
 param adminObjectId string = ''
 
@@ -402,7 +405,7 @@ var secretSettings = concat(
 // Only the migrations job gets the database owner's password
 var migrateSecretSettings = [{ env: 'DB_ADMIN_PASSWORD', secret: 'db-owner-password' }]
 
-module apps 'modules/container-apps.bicep' = {
+module apps 'modules/container-apps.bicep' = if (deployApps) {
   name: 'container-apps'
   params: {
     location: location
@@ -442,7 +445,7 @@ module apps 'modules/container-apps.bicep' = {
 }
 
 // ------------------------------------------------------------------ outputs
-output apiUrl string = apps.outputs.apiUrl
+output apiUrl string = deployApps ? apps.outputs.apiUrl : ''
 output apiAppName string = names.api
 output workerAppName string = names.worker
 output schedulerAppName string = names.scheduler
