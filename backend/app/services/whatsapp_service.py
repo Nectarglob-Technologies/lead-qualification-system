@@ -175,15 +175,28 @@ def _resolve_lead(session: Session, event: WhatsAppWebhookEvent) -> Lead:
 
 def _lead_from_email_ref(session: Session, event: WhatsAppWebhookEvent, number: str):
     """Email Phase A: the "Chat on WhatsApp" button types "(ref K7Q2X9)". Used ONLY when the
-    number matches no lead: the reference code finds the lead, and the number is kept as the
-    lead's second number when that is empty (audited). Every other case is unchanged."""
+    number matches no lead: the reference code finds the lead. A lead with no phone (an
+    email-only lead) takes the number as its main phone, so replies and later outreach reach
+    it; a lead that has a phone keeps it and takes the number as its second number when that
+    is empty. Both audited. Every other case is unchanged."""
     from app.integrations.email import links
     from app.services import email_service
 
     lead = email_service.lead_for_ref(session, links.ref_in_text((event.payload or {}).get("text")))
     if lead is None:
         return None
-    if not lead.alt_phone_e164 and lead.phone_e164 != number:
+    if not lead.phone_e164:
+        lead.phone_e164 = number
+        audit(
+            session,
+            "lead",
+            lead.id,
+            "whatsapp_number_from_email_ref",
+            None,
+            before={"phone_e164": None},
+            after={"phone_e164": number},
+        )
+    elif not lead.alt_phone_e164 and lead.phone_e164 != number:
         lead.alt_phone_e164 = number
         audit(
             session,
@@ -695,7 +708,9 @@ def _plan(session, touchpoint, *, now, max_queue) -> _Planned | None:
         "touchpoint_id": touchpoint.id,
         "message_id": message.id,
         "lead_id": lead.id,
-        "recipient": lead.phone_e164 or "",
+        # The main phone; a lead with only a second number (saved by an older version from
+        # the email chat link) is still reached on that one
+        "recipient": lead.phone_e164 or lead.alt_phone_e164 or "",
     }
     if message.content_type == "template":
         template = session.get(MessageTemplate, touchpoint.template_id)

@@ -20,6 +20,7 @@ from app.core.errors import BadRequestError, NotFoundError  # noqa: E402
 from app.integrations.email import links  # noqa: E402
 from app.integrations.email.errors import EmailError  # noqa: E402
 from app.integrations.email.fake import FakeMailClient  # noqa: E402
+from app.integrations.whatsapp.fake import FakeWhatsAppTransport  # noqa: E402
 from app.models import (  # noqa: E402
     ConsentRecord,
     EmailEvent,
@@ -414,10 +415,14 @@ def test_a_missing_lqa_folder_is_reported_and_nothing_is_read(db_session):
 # ---------------------------------------------------------------------------------------
 # WhatsApp: the button's reference code (only used when the number is unknown)
 # ---------------------------------------------------------------------------------------
-def test_whatsapp_from_an_unknown_number_with_the_ref_finds_the_lead(db_session):
-    lead, _t, queued = _queued(db_session)
-    ref = queued.message.payload["ref"]
-    number = "+9170" + str(uuid.uuid4().int)[:8]
+WA_SETTINGS = Settings(_env_file=None, app_env="test", ai_provider="fake", whatsapp_enabled=True)
+
+
+def _new_number() -> str:
+    return "+9170" + str(uuid.uuid4().int)[:8]
+
+
+def _whatsapp_in(db_session, number: str, text: str) -> WhatsAppWebhookEvent:
     event = WhatsAppWebhookEvent(
         business_account_id="test-waba",
         phone_number_id="test-phone",
@@ -428,17 +433,60 @@ def test_whatsapp_from_an_unknown_number_with_the_ref_finds_the_lead(db_session)
             "from_number": number.lstrip("+"),
             "timestamp": datetime.now(UTC).isoformat(),
             "message_type": "text",
-            "text": f"Hi, I'm interested (ref {ref})",
+            "text": text,
             "quick_reply_id": None,
         },
     )
     db_session.add(event)
     db_session.flush()
-    wa = Settings(_env_file=None, app_env="test", ai_provider="fake", whatsapp_enabled=True)
-    whatsapp_service.process_event(db_session, event, settings=wa)
+    whatsapp_service.process_event(db_session, event, settings=WA_SETTINGS)
     assert event.processing_status == "processed", event.last_error
+    return event
+
+
+def _sent_to(db_session) -> list[str]:
+    transport = FakeWhatsAppTransport()
+    whatsapp_service.process_outbound(db_session, transport, settings=None)
+    return [sent.recipient.lstrip("+") for sent in transport.sent]
+
+
+def test_whatsapp_from_an_unknown_number_with_the_ref_finds_the_lead(db_session):
+    lead, _t, queued = _queued(db_session)  # an email-only lead
+    ref = queued.message.payload["ref"]
+    number = _new_number()
+    event = _whatsapp_in(db_session, number, f"Hi, I'm interested (ref {ref})")
     assert event.lead_id == lead.id
+    # No phone before: the number becomes the main phone, so replies can reach it
+    assert lead.phone_e164 == number
+    assert lead.alt_phone_e164 is None
+
+
+def test_the_reply_to_an_email_only_lead_reaches_the_number_it_wrote_from(db_session):
+    lead, _t, queued = _queued(db_session)
+    number = _new_number()
+    _whatsapp_in(db_session, number, f"Hi (ref {queued.message.payload['ref']})")
+    sent = _sent_to(db_session)
+    assert sent and set(sent) == {number.lstrip("+")}
+
+
+def test_a_lead_with_a_phone_keeps_it_and_takes_the_new_number_as_second(db_session):
+    crm_phone = _new_number()
+    lead, _t, queued = _queued(db_session, phone_e164=crm_phone)
+    number = _new_number()
+    event = _whatsapp_in(db_session, number, f"Hi (ref {queued.message.payload['ref']})")
+    assert event.lead_id == lead.id
+    assert lead.phone_e164 == crm_phone
     assert lead.alt_phone_e164 == number
+
+
+def test_a_lead_with_only_a_second_number_is_still_answered_on_it(db_session):
+    # Saved by the earlier version: the chat-link number went to the second phone only
+    number = _new_number()
+    lead = _lead(db_session, alt_phone_e164=number)
+    event = _whatsapp_in(db_session, number, "Hi")
+    assert event.lead_id == lead.id and lead.phone_e164 is None
+    sent = _sent_to(db_session)
+    assert sent and set(sent) == {number.lstrip("+")}
 
 
 # ---------------------------------------------------------------------------------------
